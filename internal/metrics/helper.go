@@ -133,6 +133,30 @@ func NewObservableGauge(
 	return g
 }
 
+// NewObservableCounter publishes a monotonic total that observe returns, re-read
+// on every collection. Use it for a total kept outside the meter, such as one
+// restored from disk at startup, which a synchronous counter could only replay
+// as a single jump.
+//
+// observe is called on the collection path, so it must not block.
+func NewObservableCounter(
+	meter metric.Meter, path, unit, description string, observe func() int64, attrs ...attribute.KeyValue,
+) metric.Int64ObservableCounter {
+	c, err := meter.Int64ObservableCounter(
+		path,
+		metric.WithUnit(unit),
+		metric.WithDescription(description),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(observe(), metric.WithAttributes(attrs...))
+			return nil
+		}),
+	)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
 // RegisterObservableGauge is [NewObservableGauge] for a value owned by
 // something with a lifetime shorter than the process, returning a registration
 // the owner unregisters when it closes.
