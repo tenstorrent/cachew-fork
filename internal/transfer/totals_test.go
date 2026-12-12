@@ -94,3 +94,17 @@ func TestSeedRejectsNegativeCounts(t *testing.T) {
 	assert.Error(t, totals.Seed(-1, 0))
 	assert.Equal(t, transfer.TotalsSnapshot{}, totals.Snapshot())
 }
+
+func TestSeedCanBeRetriedAfterAFailedSave(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	totals := openTotals(t, filepath.Join(dir, "lifetime-totals.json"))
+	assert.NoError(t, os.WriteFile(dir, nil, 0o600))
+
+	assert.Error(t, totals.Seed(1000, 10))
+	assert.Equal(t, transfer.TotalsSnapshot{}, totals.Snapshot())
+
+	assert.NoError(t, os.Remove(dir))
+	assert.NoError(t, totals.Seed(1000, 10))
+	assert.Equal(t, transfer.TotalsSnapshot{ServedBytes: 1000, UpstreamReceivedBytes: 10, Seeded: true},
+		totals.Snapshot())
+}

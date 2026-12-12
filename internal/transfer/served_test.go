@@ -49,19 +49,21 @@ func TestCountServed(t *testing.T) {
 	}), firstSegment, "_liveness")
 
 	tests := []struct {
-		name  string
-		paths []string
-		want  map[string]int64
+		name   string
+		method string
+		paths  []string
+		want   map[string]int64
 	}{
-		{name: "CountsEveryWriteByPrefix", paths: []string{"/git/a", "/git/b", "/gomod/c"},
+		{name: "CountsEveryWriteByPrefix", method: http.MethodGet, paths: []string{"/git/a", "/git/b", "/gomod/c"},
 			want: map[string]int64{"git": 2000, "gomod": 1000}},
-		{name: "SkipsExcludedPrefixes", paths: []string{"/_liveness"}, want: map[string]int64{}},
+		{name: "SkipsExcludedPrefixes", method: http.MethodGet, paths: []string{"/_liveness"}, want: map[string]int64{}},
+		{name: "SkipsHeadRequests", method: http.MethodHead, paths: []string{"/git/a"}, want: map[string]int64{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := setupReader(t)
 			for _, path := range tt.paths {
-				handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+				handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), tt.method, path, nil))
 			}
 			assert.Equal(t, tt.want, sums(t, reader, "cachew.served_bytes_total", "prefix"))
 		})

@@ -100,21 +100,30 @@ func (t *Totals) Seed(servedBytes, upstreamReceivedBytes int64) error {
 	if t.seeded {
 		return ErrAlreadySeeded
 	}
+	// Persist before committing so a failed save leaves the seed retryable.
+	// Adding rather than storing keeps bytes recorded while the file is written.
+	staged := t.snapshot()
+	staged.ServedBytes += servedBytes
+	staged.UpstreamReceivedBytes += upstreamReceivedBytes
+	staged.Seeded = true
+	if err := t.write(staged); err != nil {
+		return err
+	}
 	t.served.Add(servedBytes)
 	t.received.Add(upstreamReceivedBytes)
 	t.seeded = true
-	return t.save()
+	return nil
 }
 
 // Save writes the totals to their file, replacing it atomically.
 func (t *Totals) Save() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.save()
+	return t.write(t.snapshot())
 }
 
-func (t *Totals) save() error {
-	data, err := json.Marshal(t.snapshot())
+func (t *Totals) write(snapshot TotalsSnapshot) error {
+	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return errors.Errorf("encode lifetime totals: %w", err)
 	}

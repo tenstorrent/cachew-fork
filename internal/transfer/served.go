@@ -28,11 +28,13 @@ func RecordServed(ctx context.Context, prefix string, n int64) {
 }
 
 // CountServed wraps next so the response body bytes of every request count as
-// served under prefixOf(request), unless that prefix is one of excluded.
+// served under prefixOf(request), unless that prefix is one of excluded. HEAD
+// requests are never counted: net/http discards their bodies but Write still
+// reports the bytes.
 func CountServed(next http.Handler, prefixOf func(*http.Request) string, excluded ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		prefix := prefixOf(r)
-		if slices.Contains(excluded, prefix) {
+		if r.Method == http.MethodHead || slices.Contains(excluded, prefix) {
 			next.ServeHTTP(w, r)
 			return
 		}
