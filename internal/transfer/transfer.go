@@ -31,6 +31,9 @@ func RecordReceived(ctx context.Context, source, strategy string, n int64) {
 	if n <= 0 {
 		return
 	}
+	if totals := installed.Load(); totals != nil {
+		totals.received.Add(n)
+	}
 	// Resolved per call rather than once, so the counter follows the current
 	// global meter provider. Calls are per response or per fetch, never per Read.
 	counter := metrics.NewMetric[metric.Int64Counter](otel.Meter("cachew.upstream"),

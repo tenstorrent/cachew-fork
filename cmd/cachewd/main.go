@@ -9,6 +9,7 @@ import (
 	_ "net/http/pprof" //nolint:gosec
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -40,6 +41,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/gomod"
 	"github.com/tenstorrent/internal-cachew/internal/tracing"
+	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
 
 type GlobalConfig struct {
@@ -153,14 +155,11 @@ func main() {
 	// first sample immediately, which left cachew_storage_bytes and its
 	// capacity/per-repo companions missing until the first storage-scan-interval
 	// tick — 15 minutes of blank storage panels after every restart.
-	metricsClient := startMetrics(ctx, logger, globalConfig.MetricsConfig)
-	defer func() {
-		if err := metricsClient.Close(); err != nil {
-			logger.ErrorContext(ctx, "Failed to close metrics client", "error", err)
-		}
-	}()
+	telemetry := startTelemetry(ctx, logger, globalConfig)
+	// Deferred so the final lifetime totals save runs after in-flight serves drain.
+	defer telemetry.close(ctx, logger)
 
-	mux, err := newMux(ctx, &shuttingDown, cr, mr, sr, providersConfigHCL, envars)
+	mux, err := newMux(ctx, &shuttingDown, cr, mr, sr, providersConfigHCL, envars, telemetry.totals)
 	fatalIfError(ctx, logger, err, "Failed to load config")
 
 	// One compiled policy gates both listeners, so the metrics port cannot end
@@ -168,7 +167,7 @@ func main() {
 	authorizer, err := opa.New(ctx, globalConfig.OPAConfig)
 	fatalIfError(ctx, logger, err, "Failed to initialise OPA middleware")
 
-	fatalIfError(ctx, logger, metricsClient.ServeMetrics(ctx, authorizer.Middleware), "Failed to start metrics server")
+	fatalIfError(ctx, logger, telemetry.metrics.ServeMetrics(ctx, authorizer.Middleware), "Failed to start metrics server")
 
 	runOPATests(ctx, logger, globalConfig.OPAConfig)
 
@@ -204,6 +203,78 @@ func main() {
 
 	cancelScheduler()
 	drainScheduler(ctx, logger, schedulerProvider)
+}
+
+// lifetimeTotalsFile is where the byte totals that outlive the process are
+// kept, relative to the state directory.
+const lifetimeTotalsFile = "lifetime-totals.json"
+
+// lifetimeTotalsSaveInterval bounds how much of the lifetime totals a crash
+// can lose.
+const lifetimeTotalsSaveInterval = 30 * time.Second
+
+// telemetry is the metrics client and the lifetime totals it publishes, which
+// are saved periodically until close.
+type telemetry struct {
+	metrics    *metrics.Client
+	totals     *transfer.Totals
+	stopSaving func()
+}
+
+func startTelemetry(ctx context.Context, logger *slog.Logger, cfg GlobalConfig) *telemetry {
+	totals := openTotals(ctx, logger, cfg.State)
+	return &telemetry{
+		metrics:    startMetrics(ctx, logger, cfg.MetricsConfig),
+		totals:     totals,
+		stopSaving: saveTotalsPeriodically(ctx, logger, totals),
+	}
+}
+
+func (t *telemetry) close(ctx context.Context, logger *slog.Logger) {
+	t.stopSaving()
+	if err := t.totals.Save(); err != nil {
+		logger.ErrorContext(ctx, "Failed to save lifetime totals", "error", err)
+	}
+	if err := t.metrics.Close(); err != nil {
+		logger.ErrorContext(ctx, "Failed to close metrics client", "error", err)
+	}
+}
+
+func openTotals(ctx context.Context, logger *slog.Logger, state string) *transfer.Totals {
+	path := filepath.Join(state, lifetimeTotalsFile)
+	totals, reset, err := transfer.OpenTotals(path)
+	fatalIfError(ctx, logger, err, "Failed to open lifetime totals")
+	if reset {
+		logger.WarnContext(ctx, "Lifetime totals file was corrupt; moved aside and restarted from zero", "path", path)
+	}
+	totals.Install()
+	return totals
+}
+
+// saveTotalsPeriodically saves totals until the returned stop is called, and
+// stop waits for any save in progress.
+func saveTotalsPeriodically(ctx context.Context, logger *slog.Logger, totals *transfer.Totals) (stop func()) {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(lifetimeTotalsSaveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := totals.Save(); err != nil {
+					logger.ErrorContext(ctx, "Failed to save lifetime totals", "error", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
 }
 
 // gracefulShutdown fails readiness, waits readinessDelay for load balancers
@@ -313,7 +384,7 @@ func printSchema(kctx *kong.Context, cr *cache.Registry, mr *metadatadb.Registry
 	}
 }
 
-func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, mr *metadatadb.Registry, sr *strategy.Registry, providersConfigHCL *hcl.AST, vars map[string]string) (http.Handler, error) {
+func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, mr *metadatadb.Registry, sr *strategy.Registry, providersConfigHCL *hcl.AST, vars map[string]string, totals *transfer.Totals) (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /_liveness", func(w http.ResponseWriter, _ *http.Request) {
@@ -354,6 +425,8 @@ func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, 
 		logging.FromContext(r.Context()).InfoContext(r.Context(), "Log level changed", "level", level)
 		_, _ = fmt.Fprintln(w, logging.GetLevel().String())
 	})
+
+	handleLifetimeTotals(mux, totals)
 
 	mux.Handle("/admin/pprof/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/debug/pprof/" + r.URL.Path[len("/admin/pprof/"):]
@@ -426,6 +499,10 @@ func newServer(
 		labeler.Add(attribute.String("cachew.http.path.prefix", extractPathPrefix(r.URL.Path)))
 		muxHandler.ServeHTTP(w, r)
 	})
+
+	// Probes and admin calls are not content served to clients.
+	handler = transfer.CountServed(handler, func(r *http.Request) string { return extractPathPrefix(r.URL.Path) },
+		"_liveness", "_readiness", "admin")
 
 	handler = authorizer.Middleware(handler)
 
