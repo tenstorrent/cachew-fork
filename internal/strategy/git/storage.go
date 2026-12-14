@@ -95,10 +95,18 @@ func (s *Strategy) runStorageSampler(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	s.sampleStorageUsage(s.ctx)
+	// The first scan above runs before warm-up has discovered the mirrors on
+	// disk, so it records git_mirrors as 0 and no per-repo series. Rescan
+	// once warm-up finishes instead of waiting a whole interval for the
+	// truth. Nil after firing: a nil channel never receives.
+	warmed := s.warmed
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-warmed:
+			warmed = nil
+			s.sampleStorageUsage(s.ctx)
 		case <-ticker.C:
 			s.sampleStorageUsage(s.ctx)
 		}

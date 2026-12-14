@@ -152,6 +152,7 @@ type Strategy struct {
 	metadataWired             chan struct{} // closed by SetMetadataStore; gates warm-up
 	wiredOnce                 sync.Once
 	ready                     atomic.Bool
+	warmed                    chan struct{} // closed once warm-up has discovered the existing mirrors
 	authz                     *repoauthz.Authorizer
 	packThreads               *packThreadBudget // nil when pack-thread-budget is disabled
 }
@@ -275,6 +276,7 @@ func New(
 		storage:       newStorageMetrics(),
 		packThreads:   registerPackThreadBudget(newPackThreadBudget(config.PackThreadBudget, cloneManager.Config().PackThreads)),
 		metadataWired: make(chan struct{}),
+		warmed:        make(chan struct{}),
 		coldPreparationDelay: func() time.Duration {
 			return rand.N(coldPreparationSpread) //nolint:gosec // The delay does not protect sensitive data.
 		},
@@ -288,8 +290,9 @@ func New(
 	// Started here, not after warm-up: warm-up (mirror discovery, one
 	// `git config` per mirror) can take a while on a large mirror set, and
 	// cachew_storage_* should not be absent from Prometheus for that whole
-	// window. Its first scan may undercount until warm-up populates
-	// cloneManager, but a low reading beats no series at all.
+	// window. Its first scan undercounts, because warm-up has not yet
+	// populated cloneManager, so the sampler scans again as soon as warm-up
+	// closes s.warmed rather than reporting no mirrors until its next tick.
 	s.scheduleStorageSampler()
 	// Run startup fetches in the background so the HTTP listener (and
 	// /_liveness) come up immediately. /_readiness gates on Ready() so the
@@ -325,6 +328,7 @@ func New(
 		// than an empty map.
 		s.scheduleIdleMirrorEvictor()
 		s.ready.Store(true)
+		close(s.warmed)
 		logger.InfoContext(warmCtx, "Git strategy ready")
 	}()
 
