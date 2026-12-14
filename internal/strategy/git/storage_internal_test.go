@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/assert/v2"
 	"go.opentelemetry.io/otel"
@@ -147,6 +148,17 @@ func TestMeasureDirSizeBytesTreatsVanishedEntriesAsExact(t *testing.T) {
 // repos. Needs `git`, not `git-lfs`.
 func newDiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitclone.Manager {
 	t.Helper()
+	cm := newUndiscoveredMirrorManager(ctx, t, n)
+	_, err := cm.DiscoverExisting(ctx)
+	assert.NoError(t, err)
+	assert.Equal(t, n, len(cm.All()))
+	return cm
+}
+
+// newUndiscoveredMirrorManager puts n bare mirrors on disk behind a manager
+// that has not yet run DiscoverExisting, as at startup before warm-up.
+func newUndiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitclone.Manager {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found in PATH")
 	}
@@ -165,9 +177,6 @@ func newDiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitcl
 	cmProvider := gitclone.NewManagerProvider(ctx, gitclone.Config{MirrorRoot: mirrorRoot}, nil)
 	cm, err := cmProvider()
 	assert.NoError(t, err)
-	_, err = cm.DiscoverExisting(ctx)
-	assert.NoError(t, err)
-	assert.Equal(t, n, len(cm.All()))
 	return cm
 }
 
@@ -234,4 +243,50 @@ func TestSampleStorageUsageRecordsRepoSizes(t *testing.T) {
 		_, tracked := s.storage.seenRepos[name]
 		assert.True(t, tracked, "expected %s to be tracked after a scan", name)
 	}
+}
+
+// The sampler's first scan runs before warm-up has discovered the mirrors on
+// disk. Without a rescan when warm-up finishes, the per-repo series stay absent
+// for a whole storage-scan-interval after every restart.
+func TestStorageSamplerRescansWhenWarmupFinishes(t *testing.T) {
+	_, baseCtx, _ := logging.Configure(context.Background(), logging.Config{})
+	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	cm := newUndiscoveredMirrorManager(ctx, t, 2)
+
+	s := &Strategy{
+		ctx:          ctx,
+		cloneManager: cm,
+		cache:        cache.NoOpCache(),
+		storage:      newStorageMetrics(),
+		warmed:       make(chan struct{}),
+	}
+	trackedRepos := func() int {
+		s.storage.mu.Lock()
+		defer s.storage.mu.Unlock()
+		return len(s.storage.seenRepos)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runStorageSampler(time.Hour)
+	}()
+
+	// The pre-warm-up scan finds nothing, and the hour-long interval rules out
+	// a tick standing in for the rescan.
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, 0, trackedRepos())
+
+	// What warm-up does before closing warmed.
+	_, err := cm.DiscoverExisting(ctx)
+	assert.NoError(t, err)
+	close(s.warmed)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for trackedRepos() != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Equal(t, 2, trackedRepos(), "the sampler should rescan as soon as warm-up finishes")
+	cancel()
+	<-done
 }
