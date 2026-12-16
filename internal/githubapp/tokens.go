@@ -13,17 +13,17 @@ import (
 
 	"github.com/alecthomas/errors"
 
+	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
 // TokenManagerProvider is a function that lazily creates a singleton TokenManager.
 type TokenManagerProvider func() (*TokenManager, error)
 
-// NewTokenManagerProvider creates a provider that lazily initializes a TokenManager
-// from one or more GitHub App configurations.
+// NewTokenManagerProvider returns a provider that lazily builds a TokenManager from GitHub App configs.
 func NewTokenManagerProvider(configs []Config, logger *slog.Logger) TokenManagerProvider {
 	return sync.OnceValues(func() (*TokenManager, error) {
-		return newTokenManager(configs, logger)
+		return newTokenManager(configs, logger, githubAPIBase, http.DefaultClient)
 	})
 }
 
@@ -37,8 +37,10 @@ type appState struct {
 	httpClient   *http.Client
 	apiBase      string
 
-	installationMu    sync.RWMutex
-	installationCache map[string]string // org -> installation ID (dynamically discovered)
+	listMu             sync.Mutex // serialises installation listings
+	installationMu     sync.RWMutex
+	installations      map[string]string // lowercased account login -> installation ID, nil until listed
+	installationOwners map[string]string // installation ID -> account login
 
 	mu     sync.RWMutex
 	tokens map[string]*cachedToken
@@ -51,16 +53,13 @@ type cachedToken struct {
 
 // TokenManager manages GitHub App installation tokens across one or more apps.
 type TokenManager struct {
-	mu       sync.RWMutex
-	orgToApp map[string]*appState
-
-	apps        []*appState // all configured apps, for dynamic installation discovery
+	apps        []*appState
 	fallbackApp *appState
 	fallbackOrg string
 }
 
-func newTokenManager(configs []Config, logger *slog.Logger) (*TokenManager, error) {
-	var apps []*appState
+func newTokenManager(configs []Config, logger *slog.Logger, apiBase string, httpClient *http.Client) (*TokenManager, error) {
+	tm := &TokenManager{}
 
 	for _, config := range configs {
 		hasAny := config.AppID != "" || config.PrivateKeyPath != ""
@@ -78,86 +77,109 @@ func newTokenManager(configs []Config, logger *slog.Logger) (*TokenManager, erro
 			return nil, errors.Wrapf(err, "github app %q", config.AppID)
 		}
 
-		apps = append(apps, &appState{
-			appID:             config.AppID,
-			jwtGenerator:      jwtGen,
-			cacheConfig:       cacheConfig,
-			httpClient:        http.DefaultClient,
-			apiBase:           githubAPIBase,
-			installationCache: make(map[string]string),
-			tokens:            make(map[string]*cachedToken),
-		})
+		app := &appState{
+			appID:        config.AppID,
+			jwtGenerator: jwtGen,
+			cacheConfig:  cacheConfig,
+			httpClient:   NewAPIClient(httpClient),
+			apiBase:      apiBase,
+			tokens:       make(map[string]*cachedToken),
+		}
+		tm.apps = append(tm.apps, app)
 
 		logger.Info("GitHub App configured", "app_id", config.AppID)
-	}
-
-	if len(apps) == 0 {
-		return nil, nil //nolint:nilnil
-	}
-
-	tm := &TokenManager{
-		orgToApp: make(map[string]*appState),
-		apps:     apps,
-	}
-
-	for i, config := range configs {
-		if config.FallbackOrg != "" {
-			if i >= len(apps) {
-				continue
-			}
-			tm.fallbackApp = apps[i]
+		if config.FallbackOrg != "" && tm.fallbackApp == nil {
+			tm.fallbackApp = app
 			tm.fallbackOrg = config.FallbackOrg
 			logger.Info("GitHub App fallback configured", "fallback_org", config.FallbackOrg, "app_id", config.AppID)
-			break
 		}
+	}
+	if len(tm.apps) == 0 {
+		return nil, nil //nolint:nilnil
 	}
 
 	return tm, nil
 }
 
 // GetTokenForOrg returns an installation token for the given GitHub organization.
-// It dynamically discovers the installation ID via the GitHub API on first use,
-// caches the result, and falls back to the fallback org's token for orgs where
-// the app is not installed.
+//
+// Installations are listed on first use and refreshed by RunInstallationRefresh. Orgs without an
+// installation get the fallback org's token.
 func (tm *TokenManager) GetTokenForOrg(ctx context.Context, org string) (string, error) {
+	token, _, err := tm.GetTokenForOrgWithInstallation(ctx, org)
+	return token, err
+}
+
+// Installation is the GitHub App installation that minted a token.
+type Installation struct {
+	// ID is unique across GitHub Apps.
+	ID    string
+	Owner string
+}
+
+// GetTokenForOrgWithInstallation also returns the installation that minted the token.
+func (tm *TokenManager) GetTokenForOrgWithInstallation(ctx context.Context, org string) (string, Installation, error) {
 	if tm == nil {
-		return "", errors.New("token manager not initialized")
+		return "", Installation{}, errors.New("token manager not initialized")
 	}
 
 	logger := logging.FromContext(ctx)
-
-	// Check cached discovery first
-	tm.mu.RLock()
-	app, ok := tm.orgToApp[org]
-	tm.mu.RUnlock()
-	if ok {
-		return app.getToken(ctx, org)
-	}
-
-	// Discover installation via GitHub API
 	for _, app := range tm.apps {
 		installationID, err := app.lookupInstallationID(ctx, org)
 		if err != nil {
-			logger.DebugContext(ctx, "Dynamic installation lookup failed", "org", org, "app_id", app.appID, "error", err)
+			logger.DebugContext(ctx, "GitHub App installation lookup failed", "org", org, "app_id", app.appID, "error", err)
 			continue
 		}
-
-		logger.InfoContext(ctx, "Dynamically discovered GitHub App installation", "org", org, "app_id", app.appID, "installation_id", installationID)
-
-		// Cache the mapping for future requests
-		tm.mu.Lock()
-		tm.orgToApp[org] = app
-		tm.mu.Unlock()
-		return app.getToken(ctx, org)
+		return app.getInstallationToken(ctx, installationID)
 	}
 
-	// Fall back to fallback org
 	if tm.fallbackApp != nil {
 		logger.InfoContext(ctx, "Using fallback org token", "requested_org", org, "fallback_org", tm.fallbackOrg)
-		return tm.fallbackApp.getToken(ctx, tm.fallbackOrg)
+		installationID, err := tm.fallbackApp.lookupInstallationID(ctx, tm.fallbackOrg)
+		if err != nil {
+			return "", Installation{}, errors.Wrap(err, "resolve fallback installation")
+		}
+		return tm.fallbackApp.getInstallationToken(ctx, installationID)
 	}
 
-	return "", errors.Errorf("no GitHub App installation found for org: %s", org)
+	return "", Installation{}, errors.Errorf("no GitHub App installation found for org: %s", org)
+}
+
+// RefreshInstallations relists every configured app's installations.
+//
+// An app whose listing fails keeps its previously known installations.
+func (tm *TokenManager) RefreshInstallations(ctx context.Context) error {
+	var errs []error
+	for _, app := range tm.apps {
+		if err := app.refreshInstallations(ctx); err != nil {
+			errs = append(errs, errors.Wrapf(err, "app %s", app.appID))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+const installationRefreshInterval = 5 * time.Minute
+const installationRefreshTimeout = 30 * time.Second
+
+// RunInstallationRefresh calls RefreshInstallations now and every five minutes until ctx is cancelled.
+//
+// This finds installations added later. Failures go to onError, which must be non-nil.
+func (tm *TokenManager) RunInstallationRefresh(ctx context.Context, onError func(error)) {
+	ticker := time.NewTicker(installationRefreshInterval)
+	defer ticker.Stop()
+	for {
+		refreshCtx, cancel := context.WithTimeout(ctx, installationRefreshTimeout)
+		err := tm.RefreshInstallations(refreshCtx)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			onError(err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // GetTokenForURL extracts the org from a GitHub URL and returns an installation token.
@@ -173,34 +195,34 @@ func (tm *TokenManager) GetTokenForURL(ctx context.Context, url string) (string,
 	return tm.GetTokenForOrg(ctx, org)
 }
 
-func (a *appState) getToken(ctx context.Context, org string) (string, error) {
-	logger := logging.FromContext(ctx).With("org", org, "app_id", a.appID)
-
+func (a *appState) getInstallationToken(ctx context.Context, installationID string) (string, Installation, error) {
 	a.installationMu.RLock()
-	installationID := a.installationCache[org]
+	owner := a.installationOwners[installationID]
 	a.installationMu.RUnlock()
-	if installationID == "" {
-		return "", errors.Errorf("no installation ID for org: %s", org)
+	if owner == "" {
+		return "", Installation{}, errors.Errorf("no owner for installation: %s", installationID)
 	}
+	installation := Installation{ID: installationID, Owner: owner}
+	logger := logging.FromContext(ctx).With("org", owner, "app_id", a.appID)
 
 	a.mu.RLock()
-	cached, exists := a.tokens[org]
+	cached, exists := a.tokens[installationID]
 	a.mu.RUnlock()
 
 	if exists && time.Now().Add(a.cacheConfig.RefreshBuffer).Before(cached.expiresAt) {
 		logger.DebugContext(ctx, "Using cached GitHub App token")
-		return cached.token, nil
+		return cached.token, installation, nil
 	}
 
 	logger.DebugContext(ctx, "Fetching new GitHub App installation token", "installation_id", installationID)
 
-	token, expiresAt, err := a.fetchInstallationToken(ctx, installationID)
+	token, expiresAt, err := a.fetchInstallationToken(ctx, owner, installationID)
 	if err != nil {
-		return "", errors.Wrap(err, "fetch installation token")
+		return "", Installation{}, errors.Wrap(err, "fetch installation token")
 	}
 
 	a.mu.Lock()
-	a.tokens[org] = &cachedToken{
+	a.tokens[installationID] = &cachedToken{
 		token:     token,
 		expiresAt: expiresAt,
 	}
@@ -208,10 +230,10 @@ func (a *appState) getToken(ctx context.Context, org string) (string, error) {
 
 	logger.InfoContext(ctx, "GitHub App token refreshed", "expires_at", expiresAt)
 
-	return token, nil
+	return token, installation, nil
 }
 
-func (a *appState) fetchInstallationToken(ctx context.Context, installationID string) (string, time.Time, error) {
+func (a *appState) fetchInstallationToken(ctx context.Context, org, installationID string) (string, time.Time, error) {
 	jwt, err := a.jwtGenerator.GenerateJWT()
 	if err != nil {
 		return "", time.Time{}, errors.Wrap(err, "generate JWT")
@@ -225,9 +247,10 @@ func (a *appState) fetchInstallationToken(ctx context.Context, installationID st
 
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+jwt)
+	req = req.WithContext(httputil.WithCooldownScope(req.Context(), "github-app:"+a.appID))
 	req.Header.Set("X-Github-Api-Version", "2022-11-28")
 
-	resp, err := a.httpClient.Do(req)
+	resp, err := a.httpClient.Do(WithAPIMetrics(req, org, "create_installation_token"))
 	if err != nil {
 		return "", time.Time{}, errors.Wrap(err, "execute request")
 	}
@@ -248,68 +271,111 @@ func (a *appState) fetchInstallationToken(ctx context.Context, installationID st
 	return result.Token, result.ExpiresAt, nil
 }
 
-// lookupInstallationID queries the GitHub API to find the installation ID for the
-// given org. It tries /orgs/{org}/installation first, then /users/{user}/installation.
-// Results are cached in installationCache.
 func (a *appState) lookupInstallationID(ctx context.Context, org string) (string, error) {
-	// Check cache first
-	a.installationMu.RLock()
-	if id, ok := a.installationCache[org]; ok {
-		a.installationMu.RUnlock()
-		return id, nil
+	if err := a.ensureInstallations(ctx); err != nil {
+		return "", err
 	}
+	a.installationMu.RLock()
+	id, ok := a.installations[strings.ToLower(org)]
 	a.installationMu.RUnlock()
+	if !ok {
+		return "", errors.Errorf("no GitHub App installation found for %s", org)
+	}
+	return id, nil
+}
 
+func (a *appState) ensureInstallations(ctx context.Context) error {
+	if a.listed() {
+		return nil
+	}
+	a.listMu.Lock()
+	defer a.listMu.Unlock()
+	if a.listed() {
+		return nil
+	}
+	return a.listInstallations(ctx)
+}
+
+func (a *appState) listed() bool {
+	a.installationMu.RLock()
+	defer a.installationMu.RUnlock()
+	return a.installations != nil
+}
+
+func (a *appState) refreshInstallations(ctx context.Context) error {
+	a.listMu.Lock()
+	defer a.listMu.Unlock()
+	return a.listInstallations(ctx)
+}
+
+func (a *appState) listInstallations(ctx context.Context) error {
 	jwt, err := a.jwtGenerator.GenerateJWT()
 	if err != nil {
-		return "", errors.Wrap(err, "generate JWT")
+		return errors.Wrap(err, "generate JWT")
 	}
-
-	// Try org endpoint first, then user endpoint
-	for _, endpoint := range []string{
-		fmt.Sprintf("%s/orgs/%s/installation", a.apiBase, org),
-		fmt.Sprintf("%s/users/%s/installation", a.apiBase, org),
-	} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	owners := map[string]string{}
+	for page := 1; ; page++ {
+		installations, err := a.listInstallationsPage(ctx, jwt, page)
 		if err != nil {
-			return "", errors.Wrap(err, "create request")
+			return err
 		}
-
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("Authorization", "Bearer "+jwt)
-		req.Header.Set("X-Github-Api-Version", "2022-11-28")
-
-		resp, err := a.httpClient.Do(req)
-		if err != nil {
-			return "", errors.Wrap(err, "execute request")
+		for _, installation := range installations {
+			if installation.Account.Login != "" {
+				owners[strconv.FormatInt(installation.ID, 10)] = installation.Account.Login
+			}
 		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == http.StatusNotFound {
-			continue
+		if len(installations) < installationsPerPage {
+			break
 		}
-
-		if resp.StatusCode != http.StatusOK {
-			return "", errors.Errorf("GitHub API returned status %d for %s", resp.StatusCode, endpoint)
-		}
-
-		var result struct {
-			ID int64 `json:"id"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			return "", errors.Wrap(err, "decode response")
-		}
-
-		installationID := strconv.FormatInt(result.ID, 10)
-
-		a.installationMu.Lock()
-		a.installationCache[org] = installationID
-		a.installationMu.Unlock()
-
-		return installationID, nil
 	}
+	a.setInstallations(owners)
+	return nil
+}
 
-	return "", errors.Errorf("no GitHub App installation found for %s", org)
+const installationsPerPage = 100
+
+type listedInstallation struct {
+	ID      int64 `json:"id"`
+	Account struct {
+		Login string `json:"login"`
+	} `json:"account"`
+}
+
+func (a *appState) listInstallationsPage(ctx context.Context, jwt string, page int) ([]listedInstallation, error) {
+	url := fmt.Sprintf("%s/app/installations?per_page=%d&page=%d", a.apiBase, installationsPerPage, page)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, errors.Wrap(err, "create request")
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req = req.WithContext(httputil.WithCooldownScope(req.Context(), "github-app:"+a.appID))
+	req.Header.Set("X-Github-Api-Version", "2022-11-28")
+
+	resp, err := a.httpClient.Do(WithAPIMetrics(req, "unknown", "list_installations"))
+	if err != nil {
+		return nil, errors.Wrap(err, "list installations")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.Errorf("GitHub API returned status %d for %s", resp.StatusCode, url)
+	}
+	var installations []listedInstallation
+	if err := json.NewDecoder(resp.Body).Decode(&installations); err != nil {
+		return nil, errors.Wrap(err, "decode installations")
+	}
+	return installations, nil
+}
+
+func (a *appState) setInstallations(owners map[string]string) {
+	installations := make(map[string]string, len(owners))
+	for id, owner := range owners {
+		installations[strings.ToLower(owner)] = id
+	}
+	a.installationMu.Lock()
+	defer a.installationMu.Unlock()
+	a.installations = installations
+	a.installationOwners = owners
 }
 
 func extractOrgFromURL(url string) (string, error) {

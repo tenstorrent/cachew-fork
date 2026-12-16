@@ -24,7 +24,10 @@ func IsStaleCommitGraphError(stderr string) bool { return isStaleCommitGraphErro
 // so tests can observe which upstream requests they are attached to without a
 // real GitHub App.
 func (s *Strategy) SetServiceToken(resolve func(ctx context.Context, org string) (string, error)) {
-	s.serviceToken = resolve
+	s.serviceToken = func(ctx context.Context, org string) (string, string, error) {
+		token, err := resolve(ctx, org)
+		return token, "", err
+	}
 }
 
 func (s *Strategy) GenerateAndUploadSnapshot(ctx context.Context, repo *gitclone.Repository) error {
@@ -115,5 +118,12 @@ func ColdPreparationQueueLimitForTest() int {
 
 // ClaimSnapshotForTest lets tests request a base snapshot claim.
 func (s *Strategy) ClaimSnapshotForTest(upstream string) (bool, error) {
-	return s.snapshotCoord.Claim(snapshotJobBase, upstream, 0)
+	return s.snapshotCoord.Load().Claim(snapshotJobBase, upstream, 0)
+}
+
+// LockSnapshotForTest holds upstream's snapshot publishing mutex until the returned func runs.
+func (s *Strategy) LockSnapshotForTest(upstream string) func() {
+	mu := s.snapshotMutexFor(upstream)
+	mu.Lock()
+	return mu.Unlock
 }

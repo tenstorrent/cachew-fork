@@ -28,6 +28,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/config"
 	"github.com/tenstorrent/internal-cachew/internal/gitclone"
 	"github.com/tenstorrent/internal-cachew/internal/githubapp"
+	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/jobscheduler"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 	"github.com/tenstorrent/internal-cachew/internal/metadatadb"
@@ -37,6 +38,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/reaper"
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 	"github.com/tenstorrent/internal-cachew/internal/s3client"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/gomod"
@@ -48,9 +50,12 @@ type GlobalConfig struct {
 	State                  string        `hcl:"state" default:"./state" help:"Base directory for all state (git mirrors, cache, etc.)."`
 	Bind                   string        `hcl:"bind" default:"127.0.0.1:8080" help:"Bind address for the server."`
 	URL                    string        `hcl:"url" default:"http://127.0.0.1:8080/" help:"Base URL for cachewd."`
+	UpstreamBackoff        time.Duration `hcl:"upstream-backoff,optional" default:"1m" help:"Cooldown after an upstream 429 with missing or invalid Retry-After; must be positive."`
+	UpstreamBackoffMax     time.Duration `hcl:"upstream-backoff-max,optional" default:"15m" help:"Longest cooldown after an upstream 429, whatever its Retry-After; raised to upstream-backoff when lower."`
 	ShutdownReadinessDelay time.Duration `hcl:"shutdown-readiness-delay,optional" default:"5s" help:"Delay between flipping readiness to 503 on SIGTERM and starting graceful shutdown."`
-	// ShutdownTimeout must be less than the pod's terminationGracePeriodSeconds
-	// (minus ShutdownReadinessDelay) or the kubelet will SIGKILL before Shutdown returns.
+	// ShutdownTimeout must be less than terminationGracePeriodSeconds minus ShutdownReadinessDelay.
+	//
+	// Otherwise the kubelet sends SIGKILL before Shutdown returns.
 	ShutdownTimeout time.Duration `hcl:"shutdown-timeout,optional" default:"150s" help:"Maximum time to wait for in-flight requests to drain on graceful shutdown."`
 	// RequiresAuthTTL is global rather than per-strategy: the git routes, the
 	// object API and the module proxy share one Authorizer, so the verdict they
@@ -60,6 +65,7 @@ type GlobalConfig struct {
 	LoggingConfig    logging.Config      `hcl:"log,block"`
 	MetricsConfig    metrics.Config      `hcl:"metrics,block"`
 	GitCloneConfig   gitclone.Config     `hcl:"git-clone,block"`
+	SpoolConfig      spool.Config        `hcl:"spool,block"`
 	S3Config         s3client.Config     `hcl:"s3,block,optional"`
 	GithubAppConfigs []githubapp.Config  `hcl:"github-app,block,optional"`
 	OPAConfig        opa.Config          `hcl:"opa,block"`
@@ -80,10 +86,9 @@ type CLI struct {
 
 	Config *os.File `hcl:"-" help:"Configuration file path." required:"" default:"cachew.hcl"`
 
-	// MutexProfileFraction sets the runtime mutex contention sample rate
-	// (1/N events captured) so /debug/pprof/mutex returns useful data.
-	// Set to 0 to disable mutex profiling. The /admin/pprof/* endpoints
-	// are always mounted via net/http/pprof; this only controls sampling.
+	// MutexProfileFraction sets the mutex contention sample rate (1/N events) for /debug/pprof/mutex.
+	//
+	// 0 disables sampling. The /admin/pprof/* endpoints are always mounted; this only controls sampling.
 	MutexProfileFraction int `help:"Mutex contention profile sample rate (1/N events). 0 disables mutex profiling." env:"MUTEX_PROFILE_FRACTION" default:"100"`
 }
 
@@ -108,15 +113,9 @@ func main() {
 	// Flipped on SIGTERM so /_readiness fails before the listener closes.
 	var shuttingDown atomic.Bool
 
-	// Enable mutex contention sampling so /admin/pprof/mutex returns
-	// useful data. The pprof endpoints themselves are mounted on the
-	// main HTTP listener under /admin/pprof/* via the net/http/pprof
-	// side-effect import; OPA gates external access.
-	runtime.SetMutexProfileFraction(cli.MutexProfileFraction)
+	configureProcess(logger, cli.MutexProfileFraction, globalConfig.UpstreamBackoff, globalConfig.UpstreamBackoffMax)
 
-	// Register the OpenTelemetry tracer provider. tracing.New is a
-	// no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, so deployments
-	// without an OTLP collector wired up are safe.
+	// tracing.New is a no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, so it is safe without a collector.
 	stopTracing, err := tracing.New(ctx, tracing.Config{Enabled: true})
 	fatalIfError(ctx, logger, err, "Failed to start tracer")
 	defer stopTracing()
@@ -130,14 +129,18 @@ func main() {
 	})
 	s3ClientProvider := s3client.NewClientProvider(ctx, globalConfig.S3Config)
 
-	// The scheduler gets its own context so workers keep running during
-	// graceful shutdown while in-flight HTTP handlers drain. We cancel it
-	// explicitly after server.Shutdown completes.
+	// The scheduler has its own context so workers keep running while HTTP handlers drain on shutdown.
+	//
+	// It is cancelled explicitly after server.Shutdown completes.
 	schedulerCtx, cancelScheduler := context.WithCancel(context.WithoutCancel(ctx))
 	schedulerProvider := jobscheduler.NewProvider(schedulerCtx, globalConfig.SchedulerConfig)
 
+	spoolProvider := spool.NewProvider(ctx, globalConfig.SpoolConfig, func(err error) {
+		logger.WarnContext(ctx, "Failed to release spooled response", "error", err)
+	})
+
 	cr, mr, sr := newRegistries(schedulerProvider, gitManagerProvider, tokenManagerProvider, s3ClientProvider,
-		globalConfig.RequiresAuthTTL)
+		globalConfig.RequiresAuthTTL, spoolProvider)
 
 	// Commands
 	switch { //nolint:gocritic
@@ -168,6 +171,7 @@ func main() {
 	fatalIfError(ctx, logger, err, "Failed to initialise OPA middleware")
 
 	fatalIfError(ctx, logger, telemetry.metrics.ServeMetrics(ctx, authorizer.Middleware), "Failed to start metrics server")
+	fatalIfError(ctx, logger, startGitHubAppPollers(ctx, tokenManagerProvider), "Failed to start GitHub App pollers")
 
 	runOPATests(ctx, logger, globalConfig.OPAConfig)
 
@@ -195,11 +199,11 @@ func main() {
 		stopSignals()
 	}
 
-	// Stop scheduling new work once shutdown begins; cancelScheduler below
-	// performs the hard teardown after in-flight jobs drain.
+	// Stop new work at shutdown; cancelScheduler below tears down after in-flight jobs drain.
 	drainSchedulerIntake(schedulerProvider)
 
-	gracefulShutdown(ctx, logger, server, &shuttingDown, globalConfig.ShutdownReadinessDelay, globalConfig.ShutdownTimeout)
+	gracefulShutdown(ctx, logger, server, &shuttingDown, spoolProvider, globalConfig.ShutdownReadinessDelay,
+		globalConfig.ShutdownTimeout)
 
 	cancelScheduler()
 	drainScheduler(ctx, logger, schedulerProvider)
@@ -277,13 +281,15 @@ func saveTotalsPeriodically(ctx context.Context, logger *slog.Logger, totals *tr
 	}
 }
 
-// gracefulShutdown fails readiness, waits readinessDelay for load balancers
-// to drain, then runs http.Server.Shutdown bounded by shutdownTimeout.
+// gracefulShutdown fails readiness and waits readinessDelay for load balancers to drain.
+//
+// It then runs http.Server.Shutdown bounded by shutdownTimeout.
 func gracefulShutdown(
 	ctx context.Context,
 	logger *slog.Logger,
 	server *http.Server,
 	shuttingDown *atomic.Bool,
+	spools spool.Provider,
 	readinessDelay time.Duration,
 	shutdownTimeout time.Duration,
 ) {
@@ -300,6 +306,10 @@ func gracefulShutdown(
 		logger.ErrorContext(shutdownCtx, "Server shutdown error", "error", err)
 	} else {
 		logger.InfoContext(shutdownCtx, "Server shut down cleanly")
+	}
+	// Spool fills feed in-flight responses, so they are only cancelled once the server has drained.
+	if registry, err := spools(); err == nil {
+		registry.Close()
 	}
 }
 
@@ -337,6 +347,7 @@ func newRegistries(
 	tokenManagerProvider githubapp.TokenManagerProvider,
 	s3ClientProvider s3client.ClientProvider,
 	requiresAuthTTL time.Duration,
+	spoolProvider spool.Provider,
 ) (
 	*cache.Registry,
 	*metadatadb.Registry,
@@ -360,12 +371,13 @@ func newRegistries(
 
 	sr := strategy.NewRegistry()
 	strategy.RegisterAPIV1(sr, repoAuthorizer)
-	strategy.RegisterArtifactory(sr)
-	strategy.RegisterGitHubReleases(sr, tokenManagerProvider)
-	strategy.RegisterHermit(sr)
-	strategy.RegisterHost(sr)
-	strategy.RegisterHTTPProxy(sr)
-	git.Register(sr, scheduler, cloneManagerProvider, tokenManagerProvider, repoAuthorizer)
+	strategy.RegisterArtifactory(sr, spoolProvider)
+	strategy.RegisterGitHubReleases(sr, tokenManagerProvider, spoolProvider)
+	strategy.RegisterHermit(sr, spoolProvider)
+	strategy.RegisterHost(sr, spoolProvider)
+	strategy.RegisterHTTPProxy(sr, spoolProvider)
+	strategy.RegisterOCI(sr, spoolProvider)
+	git.Register(sr, scheduler, cloneManagerProvider, tokenManagerProvider, spoolProvider, repoAuthorizer)
 	gomod.Register(sr, cloneManagerProvider, repoAuthorizer)
 
 	return cr, mr, sr
@@ -392,9 +404,7 @@ func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, 
 		_, _ = w.Write([]byte("OK")) //nolint:errcheck
 	})
 
-	// readiers is populated by config.Load below. The /_readiness handler
-	// reads it through this closure so the slice is in scope before the
-	// HTTP server starts accepting connections.
+	// readiers is filled by config.Load below; the /_readiness closure captures it before the server starts.
 	var readiers []strategy.Readier
 	mux.HandleFunc("GET /_readiness", func(w http.ResponseWriter, _ *http.Request) {
 		if shuttingDown.Load() {
@@ -442,7 +452,6 @@ func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, 
 	return handler, nil
 }
 
-// runOPATests executes the configured OPA policy tests at startup, exiting if any fail.
 func runOPATests(ctx context.Context, logger *slog.Logger, cfg opa.Config) {
 	passed, err := opa.RunTests(ctx, cfg)
 	fatalIfError(ctx, logger, err, "OPA tests failed")
@@ -475,8 +484,6 @@ func fatalIfError(ctx context.Context, logger *slog.Logger, err error, msg strin
 	os.Exit(1)
 }
 
-// extractPathPrefix extracts the strategy name, path prefix from a request path.
-// Examples: /git/... -> "git", /gomod/... -> "gomod", /api/v1/... -> "api".
 func extractPathPrefix(path string) string {
 	if path == "" || path == "/" {
 		return ""
@@ -484,6 +491,24 @@ func extractPathPrefix(path string) string {
 	trimmed := strings.TrimPrefix(path, "/")
 	prefix, _, _ := strings.Cut(trimmed, "/")
 	return prefix
+}
+
+// startGitHubAppPollers refreshes GitHub App installations and polls the rate limit in the background, when a GitHub
+// App is configured.
+func startGitHubAppPollers(ctx context.Context, provider githubapp.TokenManagerProvider) error {
+	manager, err := provider()
+	if err != nil {
+		return errors.Wrap(err, "create GitHub App token manager")
+	}
+	if manager != nil {
+		go manager.RunInstallationRefresh(ctx, func(err error) {
+			logging.FromContext(ctx).WarnContext(ctx, "Failed to refresh GitHub App installations", "error", err)
+		})
+		go githubapp.NewRateLimitPoller(manager, 0).Run(ctx, func(err error) {
+			logging.FromContext(ctx).WarnContext(ctx, "Failed to poll GitHub rate limit", "error", err)
+		})
+	}
+	return nil
 }
 
 func newServer(
@@ -506,6 +531,9 @@ func newServer(
 
 	handler = authorizer.Middleware(handler)
 
+	// Reject before OPA so policies can't be bypassed with encoded dot segments.
+	handler = httputil.RejectTraversal(handler)
+
 	// Add standard otelhttp middleware
 	handler = otelhttp.NewMiddleware(metricsConfig.ServiceName,
 		otelhttp.WithMeterProvider(otel.GetMeterProvider()),
@@ -515,8 +543,7 @@ func newServer(
 	handler = logging.Middleware(handler, logConfig)
 
 	logger := logging.FromContext(ctx)
-	// Strip cancellation so SIGTERM doesn't abort in-flight handlers via
-	// r.Context(); Server.Shutdown is what waits for them to finish.
+	// Strip cancellation so SIGTERM doesn't abort in-flight handlers; Server.Shutdown waits for them.
 	baseCtx := context.WithoutCancel(ctx)
 	return &http.Server{
 		Addr:              bind,
@@ -533,9 +560,21 @@ func newServer(
 	}
 }
 
-// loadGlobalConfig unmarshals the global config from HCL, using a two-pass
-// approach so that the "state" field is resolved first and then injected as
-// CACHEW_STATE for expansion in other defaults (e.g. mirror-root, disk root).
+func configureProcess(logger *slog.Logger, mutexProfileFraction int, upstreamBackoff, upstreamBackoffMax time.Duration) {
+	// Enable mutex sampling for /admin/pprof/mutex.
+	//
+	// The pprof endpoints are mounted on the main listener via net/http/pprof; OPA gates external access.
+	runtime.SetMutexProfileFraction(mutexProfileFraction)
+
+	// All strategies using http.DefaultTransport share per-host and per-credential 429 cooldowns.
+	//
+	// Origin metrics sit below the cooldowns so requests rejected during a cooldown are not counted.
+	http.DefaultTransport = httputil.NewBackoffTransport(metrics.NewOriginTransport(http.DefaultTransport), upstreamBackoff, upstreamBackoffMax, logger) //nolint:reassign
+}
+
+// loadGlobalConfig unmarshals the global config from HCL in two passes.
+//
+// The first resolves "state", which is injected as CACHEW_STATE to expand other defaults such as mirror-root.
 func loadGlobalConfig(ast *hcl.AST) (GlobalConfig, map[string]string, error) {
 	var cfg GlobalConfig
 	schema, err := hcl.Schema(&cfg)
@@ -573,6 +612,11 @@ func loadGlobalConfig(ast *hcl.AST) (GlobalConfig, map[string]string, error) {
 	if err := hcl.UnmarshalAST(ast, &cfg, hcl.HydratedImplicitBlocks(true), expanding); err != nil {
 		return cfg, nil, errors.Errorf("load global config: %w", err)
 	}
+	if cfg.UpstreamBackoff <= 0 {
+		return cfg, nil, errors.New("upstream-backoff must be positive")
+	}
+	// Keeps configs that set only a long upstream-backoff valid.
+	cfg.UpstreamBackoffMax = max(cfg.UpstreamBackoffMax, cfg.UpstreamBackoff)
 
 	return cfg, envars, nil
 }

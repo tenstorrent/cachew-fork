@@ -21,8 +21,6 @@ import (
 	"github.com/tenstorrent/internal-cachew/client"
 )
 
-// Compile-time assertion that the concrete Client satisfies the narrow
-// interface ParallelGet drives.
 var _ client.RangeReader = (*client.Client)(nil)
 
 func patternBytes(n int) []byte {
@@ -33,16 +31,13 @@ func patternBytes(n int) []byte {
 	return data
 }
 
-// collect runs ParallelGet into an in-memory WriterAt and returns the
-// reassembled bytes.
 func collect(c client.RangeReader, key client.Key, chunkSize int64, concurrency int) ([]byte, error) {
 	dst := &bufferAt{}
 	err := client.ParallelGet(context.Background(), c, key, dst, chunkSize, concurrency)
 	return dst.buf, err
 }
 
-// rangeFlipReader serves correct byte ranges but reports a different ETag for
-// any chunk past the first, simulating an object rewritten mid-download.
+// rangeFlipReader reports a different ETag for chunks past the first, simulating a mid-download rewrite.
 type rangeFlipReader struct {
 	data      []byte
 	firstETag string
@@ -77,9 +72,7 @@ func TestParallelGetETagMismatch(t *testing.T) {
 	assert.Contains(t, err.Error(), "object changed during read")
 }
 
-// ifMatchFlipReader honours If-Match against firstETag on the discovery request
-// but reports restETag (and a 412) for any pinned chunk, modelling a server that
-// enforces If-Match on an object rewritten mid-download.
+// ifMatchFlipReader fails pinned chunks with a 412, modelling If-Match enforcement on a mid-download rewrite.
 type ifMatchFlipReader struct {
 	data      []byte
 	firstETag string
@@ -118,8 +111,7 @@ func TestParallelGetPreconditionFailedOnRewrite(t *testing.T) {
 	assert.Contains(t, err.Error(), "object changed during read")
 }
 
-// noETagReader serves byte ranges but never sets an ETag, modelling a legacy
-// entry or a RangeReader implementation that omits it.
+// noETagReader serves byte ranges without an ETag, modelling a legacy entry or a RangeReader that omits it.
 type noETagReader struct {
 	data []byte
 }
@@ -155,9 +147,7 @@ func TestParallelGetNoETagSingleChunk(t *testing.T) {
 	assert.Equal(t, data, got)
 }
 
-// changingSizeReader serves a multi-chunk body with no ETag on the ranged
-// discovery request, then a differently sized body on the subsequent full
-// (non-range) read, modelling an object rewritten between the two requests.
+// changingSizeReader serves an ETag-less ranged body, then a different full body, modelling a rewrite between them.
 type changingSizeReader struct {
 	discovery []byte
 	rewritten []byte
@@ -195,9 +185,7 @@ type openRecord struct {
 	IfMatch string
 }
 
-// recordingReader serves byte ranges and records the Range and If-Match options
-// of every Open call (both "" for a full, non-ranged read), so tests can assert
-// how the object was fetched and how chunks were pinned.
+// recordingReader serves byte ranges and records each Open's Range and If-Match, both empty for a full read.
 type recordingReader struct {
 	data []byte
 	etag string
@@ -285,6 +273,127 @@ func TestParallelGetPinsChunksWithIfMatch(t *testing.T) {
 	assert.Equal(t, expected, c.opens)
 }
 
+// faultyReader is a recordingReader that injects one queued fault per open at a given start offset.
+//
+// A fault is an HTTP status, or a body cut after some bytes with an error (io.EOF for a clean early end).
+type faultyReader struct {
+	recordingReader
+
+	faultsMu sync.Mutex
+	statuses map[int64][]int
+	cuts     map[int64][]bodyCut
+}
+
+type bodyCut struct {
+	after int64
+	err   error
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func (f *faultyReader) Open(ctx context.Context, key client.Key, opts ...client.RequestOption) (io.ReadCloser, http.Header, error) {
+	body, headers, err := f.recordingReader.Open(ctx, key, opts...)
+	if err != nil {
+		return nil, headers, err
+	}
+	start, _, _ := client.NewRequestOptions(opts...).ResolveRange(int64(len(f.data)), f.etag)
+	f.faultsMu.Lock()
+	defer f.faultsMu.Unlock()
+	if statuses := f.statuses[start]; len(statuses) > 0 {
+		f.statuses[start] = statuses[1:]
+		return nil, nil, errors.Join(&client.HTTPStatusError{StatusCode: statuses[0]}, body.Close())
+	}
+	if cuts := f.cuts[start]; len(cuts) > 0 {
+		f.cuts[start] = cuts[1:]
+		return io.NopCloser(io.MultiReader(io.LimitReader(body, cuts[0].after), errReader{cuts[0].err})), headers, nil
+	}
+	return body, headers, nil
+}
+
+func (f *faultyReader) ranges() []openRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	opens := slices.Clone(f.opens)
+	slices.SortFunc(opens, func(a, b openRecord) int { return strings.Compare(a.Range, b.Range) })
+	return opens
+}
+
+func TestParallelGetResumesBrokenChunksFromTheirOffset(t *testing.T) {
+	data := patternBytes(1000)
+	c := &faultyReader{
+		recordingReader: recordingReader{data: data, etag: `"v1"`},
+		cuts: map[int64][]bodyCut{
+			0:   {{after: 10, err: io.EOF}},
+			300: {{after: 40, err: io.ErrUnexpectedEOF}},
+			340: {{after: 5, err: io.ErrUnexpectedEOF}},
+		},
+	}
+	got, err := collect(c, client.NewKey("k"), 100, 4)
+	assert.NoError(t, err)
+	assert.Equal(t, data, got)
+
+	opens := c.ranges()
+	assert.SliceContains(t, opens, openRecord{Range: "bytes=10-99", IfMatch: `"v1"`})
+	assert.SliceContains(t, opens, openRecord{Range: "bytes=340-399", IfMatch: `"v1"`})
+	assert.SliceContains(t, opens, openRecord{Range: "bytes=345-399", IfMatch: `"v1"`})
+	assert.Equal(t, 13, len(opens))
+}
+
+func TestParallelGetResumesSingleChunkObject(t *testing.T) {
+	data := patternBytes(80)
+	c := &faultyReader{
+		recordingReader: recordingReader{data: data, etag: `"v1"`},
+		cuts:            map[int64][]bodyCut{0: {{after: 30, err: io.ErrUnexpectedEOF}}},
+	}
+	got, err := collect(c, client.NewKey("k"), 100, 4)
+	assert.NoError(t, err)
+	assert.Equal(t, data, got)
+	assert.Equal(t, []openRecord{{Range: "bytes=0-99"}, {Range: "bytes=30-79", IfMatch: `"v1"`}}, c.ranges())
+}
+
+func TestParallelGetRetriesServerErrors(t *testing.T) {
+	data := patternBytes(1000)
+	c := &faultyReader{
+		recordingReader: recordingReader{data: data, etag: `"v1"`},
+		statuses:        map[int64][]int{0: {http.StatusServiceUnavailable}, 500: {http.StatusBadGateway, http.StatusBadGateway}},
+	}
+	got, err := collect(c, client.NewKey("k"), 100, 4)
+	assert.NoError(t, err)
+	assert.Equal(t, data, got)
+	assert.Equal(t, 13, len(c.ranges()))
+}
+
+func TestParallelGetGivesUpOnPersistentlyBrokenChunk(t *testing.T) {
+	cut := bodyCut{after: 1, err: io.ErrUnexpectedEOF}
+	c := &faultyReader{
+		recordingReader: recordingReader{data: patternBytes(1000), etag: `"v1"`},
+		cuts:            map[int64][]bodyCut{500: {cut}, 501: {cut}, 502: {cut}, 503: {cut}, 504: {cut}},
+	}
+	_, err := collect(c, client.NewKey("k"), 100, 4)
+	assert.IsError(t, err, io.ErrUnexpectedEOF)
+	assert.Contains(t, err.Error(), "write chunk at offset 503")
+	assert.Equal(t, []bodyCut{cut}, c.cuts[504])
+}
+
+func TestParallelGetDoesNotRetryClientErrors(t *testing.T) {
+	c := &faultyReader{
+		recordingReader: recordingReader{data: patternBytes(1000), etag: `"v1"`},
+		statuses:        map[int64][]int{500: {http.StatusForbidden}},
+	}
+	_, err := collect(c, client.NewKey("k"), 100, 4)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected status code: 403")
+	opens := 0
+	for _, open := range c.ranges() {
+		if open.Range == "bytes=500-599" {
+			opens++
+		}
+	}
+	assert.Equal(t, 1, opens)
+}
+
 func TestParallelGetEmptyObject(t *testing.T) {
 	c := &recordingReader{data: nil, etag: `"v1"`}
 	got, err := collect(c, client.NewKey("k"), 100, 4)
@@ -329,8 +438,7 @@ func TestParallelGetRejectsMidflightRangeIgnore(t *testing.T) {
 	assert.Contains(t, err.Error(), "server ignored range")
 }
 
-// bufferAt is an in-memory io.WriterAt that extends like a file, zero-filling
-// gaps, so tests can assert reassembly without touching disk.
+// bufferAt is an in-memory io.WriterAt that extends like a file, zero-filling gaps.
 type bufferAt struct {
 	mu  sync.Mutex
 	buf []byte
@@ -346,9 +454,7 @@ func (b *bufferAt) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-// fullBodyOnChunkReader honours the discovery range (start 0) with a proper 206
-// but ignores the range on any later chunk, returning the entire object with the
-// same ETag — modelling a backend that degrades to full responses mid-download.
+// fullBodyOnChunkReader ranges the discovery chunk but returns the whole object, with Content-Range, for later ones.
 type fullBodyOnChunkReader struct {
 	data []byte
 	etag string
@@ -371,9 +477,7 @@ func (r *fullBodyOnChunkReader) Open(_ context.Context, _ client.Key, opts ...cl
 	return io.NopCloser(bytes.NewReader(r.data)), headers, nil
 }
 
-// midflightRangeIgnoreReader ranges the discovery chunk but answers subsequent
-// chunk requests with the full body and no Content-Range, modelling a replica
-// that stops honouring ranges mid-download.
+// midflightRangeIgnoreReader ranges the discovery chunk but answers later ones with the full body and no range.
 type midflightRangeIgnoreReader struct {
 	data []byte
 	etag string
@@ -393,8 +497,7 @@ func (r *midflightRangeIgnoreReader) Open(_ context.Context, _ client.Key, opts 
 	return io.NopCloser(bytes.NewReader(r.data)), headers, nil
 }
 
-// ignoreRangeReader returns the whole object with no Content-Range regardless of
-// the requested range, modelling a backend that doesn't honour ranges.
+// ignoreRangeReader always returns the whole object with no Content-Range.
 type ignoreRangeReader struct{ data []byte }
 
 func (r *ignoreRangeReader) Open(_ context.Context, _ client.Key, _ ...client.RequestOption) (io.ReadCloser, http.Header, error) {
@@ -403,9 +506,7 @@ func (r *ignoreRangeReader) Open(_ context.Context, _ client.Key, _ ...client.Re
 	return io.NopCloser(bytes.NewReader(r.data)), headers, nil
 }
 
-// reorderReader serves correct byte ranges but delays earlier offsets longer
-// than later ones, so within the in-flight window chunks complete out of order
-// and the writer must buffer and reorder them.
+// reorderReader delays earlier offsets longer than later ones so chunks complete out of order.
 type reorderReader struct {
 	data      []byte
 	etag      string
@@ -421,8 +522,6 @@ func (r *reorderReader) Open(_ context.Context, _ client.Key, opts ...client.Req
 		headers.Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 		return nil, headers, client.ErrRangeNotSatisfiable
 	}
-	// Earlier chunks within a window sleep longer, so higher offsets finish
-	// first and the writer is forced to reorder.
 	if outcome == client.RangePartial {
 		chunks := (size - start) / r.chunkSize
 		time.Sleep(time.Duration(chunks) * time.Millisecond)
@@ -435,8 +534,7 @@ func (r *reorderReader) Open(_ context.Context, _ client.Key, opts ...client.Req
 	return io.NopCloser(bytes.NewReader(r.data[start : start+length])), headers, nil
 }
 
-// failingChunkReader serves ranges normally but errors when the requested range
-// starts at failAtStart, modelling a mid-download fetch failure.
+// failingChunkReader errors when a requested range starts at failAtStart, modelling a mid-download failure.
 type failingChunkReader struct {
 	data        []byte
 	etag        string

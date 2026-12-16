@@ -21,6 +21,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/jobscheduler"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz/authztest"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 )
@@ -182,6 +183,8 @@ func TestGitNamespaceObjectAuthorization(t *testing.T) {
 		{name: "MutationRefused", method: http.MethodPost, namespace: "git",
 			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
 		{name: "DeleteRefused", method: http.MethodDelete, namespace: "git",
+			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
+		{name: "MetadataUpdateRefused", method: http.MethodPatch, namespace: "git",
 			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
 		// Namespace names may contain uppercase, and a case-insensitive filesystem
 		// collates them to one directory of objects while their metadata is keyed
@@ -366,10 +369,12 @@ func TestGitObjectAuthzIndependentOfGitStrategyFlag(t *testing.T) {
 			assert.NoError(t, err)
 			t.Cleanup(scheduler.Wait)
 			clones := gitclone.NewManagerProvider(ctx, gitclone.Config{MirrorRoot: t.TempDir(), FetchInterval: 24 * time.Hour}, nil)
+			spools, err := spool.New(ctx, spool.Config{Dir: t.TempDir()}, func(err error) { t.Error(err) })
+			assert.NoError(t, err)
 			gitStrategy, err := git.New(ctx, test.gitConfig,
 				func() (*jobscheduler.RootScheduler, error) { return scheduler, nil },
 				root.Namespace(gitobject.Namespace), mux, clones,
-				func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+				func() (*githubapp.TokenManager, error) { return nil, nil }, spools, nil) //nolint:nilnil
 			assert.NoError(t, err)
 
 			api, err := strategy.NewAPIV1(ctx, test.apiConfig, root.Namespace("apiv1"), mux, nil, nil)

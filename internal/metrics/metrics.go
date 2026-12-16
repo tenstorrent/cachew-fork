@@ -124,8 +124,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	provider := sdkmetric.NewMeterProvider(providerOpts...)
 	otel.SetMeterProvider(provider)
 
-	// Emit Go runtime metrics (runtime.go.*) on the configured meter
-	// provider. Replaces the dd-trace-go tracer's WithRuntimeMetrics().
+	// Emit Go runtime metrics (runtime.go.*), replacing the dd-trace-go tracer's WithRuntimeMetrics().
 	if err := otelruntime.Start(otelruntime.WithMinimumReadMemStatsInterval(time.Second)); err != nil {
 		return nil, errors.Errorf("starting OTel runtime instrumentation: %w", err)
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
@@ -305,9 +306,7 @@ func TestRangeGetIfRange(t *testing.T) {
 	}
 }
 
-// TestRangeStoredContentRangeIgnored guards against a client-supplied
-// Content-Range request header being stored and later replayed, which would
-// make a plain GET spuriously answer 206.
+// TestRangeStoredContentRangeIgnored guards against a stored client Content-Range making a plain GET answer 206.
 func TestRangeStoredContentRangeIgnored(t *testing.T) {
 	handler, ctx := testAPISetup(t)
 	key := cache.NewKey("range-stored-cr")
@@ -372,7 +371,9 @@ func (stubStrategy) String() string { return "stub" }
 
 func TestObjectAuthorizationOfStrategyNamespaces(t *testing.T) {
 	registry := strategy.NewRegistry()
-	strategy.RegisterHost(registry)
+	spools := spool.NewProvider(t.Context(), spool.Config{Dir: t.TempDir()}, func(err error) { t.Error(err) })
+	strategy.RegisterHost(registry, spools)
+	strategy.RegisterOCI(registry, spools)
 	strategy.Register(registry, "stub", "A strategy with no object authorization rule.",
 		func(context.Context, stubConfig, cache.Cache, strategy.Mux) (stubStrategy, error) {
 			return stubStrategy{}, nil
@@ -385,6 +386,7 @@ func TestObjectAuthorizationOfStrategyNamespaces(t *testing.T) {
 	}{
 		{name: "NamespaceNoStrategyOwns", namespace: "team-ci", wantStatus: http.StatusOK},
 		{name: "StrategyNamespaceServedUnchecked", namespace: "host", wantStatus: http.StatusOK},
+		{name: "OCINamespaceServedUnchecked", namespace: "oci", wantStatus: http.StatusOK},
 		{name: "StrategyNamespaceWithoutRule", namespace: "stub", wantStatus: http.StatusNotFound},
 		{name: "StrategyNamespaceWithoutRuleDifferentlyCased", namespace: "STUB", wantStatus: http.StatusNotFound},
 	}

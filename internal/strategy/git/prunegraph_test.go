@@ -80,7 +80,7 @@ func TestPruneJobRepairsStaleCommitGraph(t *testing.T) {
 
 	s, err := git.New(ctx, git.Config{
 		PruneInterval: time.Hour,
-	}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+	}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	waitForReady(t, s)
 

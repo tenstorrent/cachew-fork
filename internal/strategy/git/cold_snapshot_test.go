@@ -154,7 +154,7 @@ func newColdSnapshotStrategyWithConfig(
 	config.DisableUpstreamAuthz = true
 	managerProvider := gitclone.NewManagerProvider(ctx, gitclone.Config{MirrorRoot: mirrorRoot}, nil)
 	strategy, err := git.New(ctx, config, scheduler, c, mux, managerProvider,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	if config.SnapshotInterval > 0 {
 		strategy.SetMetadataStore(nil)
@@ -314,10 +314,12 @@ func TestColdSnapshotPreparationReusesSharedPublication(t *testing.T) {
 	})
 
 	blockerStarted := make(chan struct{})
-	releaseBlocker := make(chan struct{})
+	blocker := make(chan struct{})
+	releaseBlocker := sync.OnceFunc(func() { close(blocker) })
+	t.Cleanup(releaseBlocker)
 	scheduler.Submit("blocker", "blocker", func(context.Context) error {
 		close(blockerStarted)
-		<-releaseBlocker
+		<-blocker
 		return nil
 	})
 	<-blockerStarted
@@ -338,7 +340,7 @@ func TestColdSnapshotPreparationReusesSharedPublication(t *testing.T) {
 			return err
 		})
 	assert.NoError(t, err)
-	close(releaseBlocker)
+	releaseBlocker()
 	waitForColdCondition(t, func() bool { return !strategy.MirrorPreparationScheduled(coldTestUpstream) })
 	repo := manager.Get(coldTestUpstream)
 	assert.True(t, repo != nil)
@@ -424,10 +426,12 @@ func TestColdSnapshotPreparationPublishesFromReadyMirror(t *testing.T) {
 	})
 
 	blockerStarted := make(chan struct{})
-	releaseBlocker := make(chan struct{})
+	blocker := make(chan struct{})
+	releaseBlocker := sync.OnceFunc(func() { close(blocker) })
+	t.Cleanup(releaseBlocker)
 	scheduler.Submit("blocker", "blocker", func(context.Context) error {
 		close(blockerStarted)
-		<-releaseBlocker
+		<-blocker
 		return nil
 	})
 	<-blockerStarted
@@ -445,7 +449,7 @@ func TestColdSnapshotPreparationPublishesFromReadyMirror(t *testing.T) {
 	assert.True(t, repo != nil)
 	createTestMirrorRepo(t, repo.Path())
 	repo.MarkReady()
-	close(releaseBlocker)
+	releaseBlocker()
 
 	select {
 	case <-gate.started:
@@ -479,7 +483,7 @@ func TestColdSnapshotPreparationCoordinatesAcrossReplicas(t *testing.T) {
 		mux := newTestMux()
 		managerProvider := gitclone.NewManagerProvider(ctx, gitclone.Config{MirrorRoot: mirrorRoot}, nil)
 		strategy, err := git.New(ctx, git.Config{SnapshotInterval: time.Hour, DisableUpstreamAuthz: true}, newTestScheduler(ctx, t), sharedCache, mux,
-			managerProvider, func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+			managerProvider, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 		assert.NoError(t, err)
 		strategy.SetColdPreparationDelay(func() time.Duration { return 0 })
 		strategy.SetMetadataStore(store)

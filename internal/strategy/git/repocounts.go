@@ -22,16 +22,14 @@ const (
 	defaultRepoCountsReapInterval  = 24 * time.Hour
 )
 
-// RepoCounts tracks per-repository clone counts in a daily-bucketed IntMap.
-// All methods are nil-safe.
+// RepoCounts tracks per-repository clone counts in a daily-bucketed IntMap; all methods are nil-safe.
 type RepoCounts struct {
 	counts        *metadatadb.IntMap[string]
 	now           func() time.Time
 	retentionDays int
 }
 
-// NewRepoCounts returns nil if ns is nil so callers don't need a separate
-// "no metadata configured" code path.
+// NewRepoCounts returns nil if ns is nil, so callers need no separate "no metadata" path.
 func NewRepoCounts(ns *metadatadb.Namespace) *RepoCounts {
 	if ns == nil {
 		return nil
@@ -51,12 +49,10 @@ func (r *RepoCounts) IncrementClone(upstreamURL string) error {
 	return errors.Wrap(r.counts.Add(repoCountsKey(upstreamURL, r.now()), 1), "increment repo count")
 }
 
-// uploadPackBodyInspectLimit bounds CPU spend on hostile bodies; real bodies
-// are well under this, including multi-ref fetches against monorepos.
+// uploadPackBodyInspectLimit bounds CPU spend on hostile bodies; real ones, even monorepo fetches, are well under it.
 const uploadPackBodyInspectLimit = 64 * 1024
 
-// lsRefsLookahead caps the prefix scanned for v2 command=ls-refs. The command
-// is in the first pkt-line, so this is generous.
+// lsRefsLookahead caps the prefix scanned for v2 command=ls-refs, which is always in the first pkt-line.
 const lsRefsLookahead = 256
 
 //nolint:gochecknoglobals // hoisted to avoid per-request []byte allocation
@@ -67,15 +63,8 @@ var (
 
 // RequestIsClone reports whether r is an initial clone of a Git repo.
 //
-// Detection: POST /git-upload-pack whose pkt-line body contains no "have <oid>"
-// line. v2 command=ls-refs (discovery) is also rejected. The body is buffered
-// and replayed via io.NopCloser.
-//
-// ParseUploadPackRequest in uploadpack.go fully parses the body for incremental
-// pull-through. Both exist on purpose: RequestIsClone only needs a prefix to
-// detect haves, while the incremental path needs the full want list. If you
-// change pkt-line handling here, check whether uploadpack.go needs the same
-// fix.
+// A clone is a POST /git-upload-pack with no "have <oid>" line that is not v2 command=ls-refs; the inspected prefix is
+// replayed. ParseUploadPackRequest in uploadpack.go parses the full want list, so keep pkt-line handling in sync.
 func RequestIsClone(pathValue string, r *http.Request) (bool, error) {
 	if r.Method != http.MethodPost || !strings.HasSuffix(pathValue, "/git-upload-pack") {
 		return false, nil
@@ -116,23 +105,32 @@ func inspectUploadPackBody(r *http.Request) ([]byte, error) {
 		return nil, errors.Wrap(err, "read upload-pack body")
 	}
 	prefix = prefix[:n]
-	// Replay: prefix + the rest of the body, untouched. ContentLength stays
-	// correct since we haven't dropped any bytes.
+	// Replay the prefix ahead of the untouched rest, so ContentLength stays correct.
 	original := r.Body
 	r.Body = struct {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(prefix), original), original}
 
-	inspect := prefix
-	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		if gr, gzErr := gzip.NewReader(bytes.NewReader(prefix)); gzErr == nil {
-			decoded, _ := io.ReadAll(io.LimitReader(gr, uploadPackBodyInspectLimit)) //nolint:errcheck // best-effort
-			_ = gr.Close()                                                           //nolint:errcheck // best-effort
-			inspect = decoded
-		}
+	return decodeUploadPackPrefix(r.Header, prefix), nil
+}
+
+func uploadPackBodyHasHaves(header http.Header, body []byte) bool {
+	inspect := decodeUploadPackPrefix(header, body[:min(len(body), uploadPackBodyInspectLimit)])
+	return !isLsRefsBody(inspect) && bytes.Contains(inspect, haveNeedle)
+}
+
+func decodeUploadPackPrefix(header http.Header, prefix []byte) []byte {
+	if !strings.EqualFold(header.Get("Content-Encoding"), "gzip") {
+		return prefix
 	}
-	return inspect, nil
+	gr, err := gzip.NewReader(bytes.NewReader(prefix))
+	if err != nil {
+		return prefix
+	}
+	decoded, _ := io.ReadAll(io.LimitReader(gr, uploadPackBodyInspectLimit)) //nolint:errcheck // best-effort
+	_ = gr.Close()                                                           //nolint:errcheck // best-effort
+	return decoded
 }
 
 func isLsRefsBody(inspect []byte) bool {
@@ -149,9 +147,9 @@ type RepoCount struct {
 	Count int64  `json:"count"`
 }
 
-// TopRepos aggregates buckets over the last windowDays days (UTC) and returns
-// rows sorted by count descending then repo name ascending. windowDays <= 0
-// means no window; limit <= 0 means no truncation.
+// TopRepos sums buckets over the last windowDays days (UTC), sorted by count descending then repo name.
+//
+// windowDays <= 0 means no window; limit <= 0 means no truncation.
 func (r *RepoCounts) TopRepos(windowDays, limit int) []RepoCount {
 	if r == nil {
 		return nil
@@ -188,8 +186,7 @@ func (r *RepoCounts) TopRepos(windowDays, limit int) []RepoCount {
 	return out
 }
 
-// Reap deletes buckets older than the retention window and any malformed keys,
-// returning the number of entries deleted.
+// Reap deletes buckets older than the retention window and malformed keys, returning how many it deleted.
 func (r *RepoCounts) Reap() (int, error) {
 	if r == nil {
 		return 0, nil

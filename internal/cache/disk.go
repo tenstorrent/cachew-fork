@@ -36,6 +36,7 @@ func RegisterDisk(r *Registry) {
 	)
 }
 
+// DiskConfig is the HCL configuration for the disk cache backend.
 type DiskConfig struct {
 	Root          string        `hcl:"root,optional" help:"Root directory for the disk storage." default:"${CACHEW_STATE}/cache"`
 	LimitMB       int           `hcl:"limit-mb,optional" help:"Maximum size of the disk cache in megabytes (defaults to 10GB)." default:"10240"`
@@ -43,6 +44,7 @@ type DiskConfig struct {
 	EvictInterval time.Duration `hcl:"evict-interval,optional" help:"Interval at which to check files for eviction (defaults to 1 minute)." default:"1m"`
 }
 
+// Disk is a Cache that stores objects as files under a root directory, with TTLs and headers in bbolt.
 type Disk struct {
 	logger    *slog.Logger
 	config    DiskConfig
@@ -82,14 +84,11 @@ const diskLockStripes = 1024
 
 var _ Cache = (*Disk)(nil)
 
-// NewDisk creates a new disk-based cache instance.
+// NewDisk creates a new disk-based cache instance. config.Root MUST be set.
 //
-// config.Root MUST be set.
-//
-// This [Cache] implementation stores cache entries under a directory. If total usage exceeds the limit, entries are
-// evicted least recently accessed first. TTLs and last access times are tracked in a bbolt database rather than
-// derived from filesystem timestamps, which are unreliable on noatime mounts. If an entry exceeds its TTL or the
-// default, it is evicted. The implementation is safe for concurrent use within a single Go process.
+// Entries are evicted least recently accessed first when usage exceeds the limit, or when past their TTL. TTLs and access
+// times live in bbolt because filesystem timestamps are unreliable on noatime mounts. Safe for concurrent use within a
+// single Go process.
 func NewDisk(ctx context.Context, config DiskConfig) (*Disk, error) {
 	logging.FromContext(ctx).InfoContext(ctx, "Constructing disk cache", "limit-mb", config.LimitMB, "evict-interval", config.EvictInterval, "root", config.Root, "max-ttl", config.MaxTTL)
 	// Validate config
@@ -372,6 +371,7 @@ func (d *Disk) keyLock(namespace Namespace, key Key) *sync.RWMutex {
 
 func (d *Disk) String() string { return "disk:" + d.config.Root }
 
+// Close stops the background eviction loop and closes the metadata database.
 func (d *Disk) Close() error {
 	d.stop()
 	<-d.evictionDone
@@ -387,6 +387,7 @@ func (d *Disk) Close() error {
 	return err
 }
 
+// Size returns the total bytes of cached files across all namespaces.
 func (d *Disk) Size() int64 {
 	return d.size.Load()
 }
@@ -426,6 +427,7 @@ func (d *Disk) TriggerEviction() {
 	}
 }
 
+// Stats reports the object count, bytes used, and configured capacity.
 func (d *Disk) Stats(_ context.Context) (Stats, error) {
 	count, err := d.db.count()
 	if err != nil {
@@ -438,6 +440,7 @@ func (d *Disk) Stats(_ context.Context) (Stats, error) {
 	}, nil
 }
 
+// Create writes to a temporary file that is renamed into place on Close; ttl is capped at MaxTTL.
 func (d *Disk) Create(ctx context.Context, key Key, headers http.Header, ttl time.Duration, opts ...Option) (Writer, error) {
 	if ttl > d.config.MaxTTL || ttl == 0 {
 		ttl = d.config.MaxTTL
@@ -485,6 +488,40 @@ func (d *Disk) Create(ctx context.Context, key Key, headers http.Header, ttl tim
 	}, nil
 }
 
+// UpdateMetadata merges headers and resets the TTL, capped at MaxTTL, without touching the file.
+func (d *Disk) UpdateMetadata(_ context.Context, key Key, headers http.Header, ttl time.Duration, opts ...Option) error {
+	if ttl > d.config.MaxTTL || ttl == 0 {
+		ttl = d.config.MaxTTL
+	}
+	lock := d.keyLock(d.namespace, key)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if _, err := os.Stat(filepath.Join(d.config.Root, d.keyToPath(d.namespace, key))); err != nil {
+		return errors.Errorf("failed to stat file: %w", err)
+	}
+	now := time.Now()
+	meta, err := d.db.getEntry(d.namespace, key)
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && now.After(meta.expiresAt)) {
+		return fs.ErrNotExist
+	}
+	if err != nil {
+		return errors.Errorf("failed to get metadata: %w", err)
+	}
+	merged, err := updatedHeaders(meta.headers, headers, opts)
+	if err != nil {
+		return err
+	}
+	expiresAt := now.Add(ttl)
+	if err := d.db.set(key, d.namespace, expiresAt, now, ttl, merged); err != nil {
+		return errors.Errorf("failed to update metadata: %w", err)
+	}
+	// set never extends a live entry's expiry, but a revalidation is demand, so
+	// it renews like a read does.
+	return errors.Wrap(d.db.recordAccess(d.namespace, key, expiresAt, now), "failed to renew expiry")
+}
+
+// Delete removes the file and its metadata; an expired entry is removed but reported as fs.ErrNotExist.
 func (d *Disk) Delete(_ context.Context, key Key) error {
 	path := d.keyToPath(d.namespace, key)
 	fullPath := filepath.Join(d.config.Root, path)
@@ -520,6 +557,7 @@ func (d *Disk) Delete(_ context.Context, key Key) error {
 	return nil
 }
 
+// Invalidate deletes the local file, treating a missing entry as success.
 func (d *Disk) Invalidate(ctx context.Context, key Key) error {
 	err := d.Delete(ctx, key)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -604,6 +642,7 @@ func (d *Disk) statLocked(
 	return info, meta.headers, false, nil
 }
 
+// Stat returns stored headers plus Content-Length; expired entries are deleted and reported as fs.ErrNotExist.
 func (d *Disk) Stat(ctx context.Context, key Key, opts ...Option) (http.Header, error) {
 	path := d.keyToPath(d.namespace, key)
 	fullPath := filepath.Join(d.config.Root, path)
@@ -647,6 +686,7 @@ func (d *Disk) openLocked(
 	return f, meta.headers, false, nil
 }
 
+// Open returns the file and its headers, recording the read so size eviction is least-recently-used.
 func (d *Disk) Open(ctx context.Context, key Key, opts ...Option) (io.ReadCloser, http.Header, error) {
 	path := d.keyToPath(d.namespace, key)
 	fullPath := filepath.Join(d.config.Root, path)
@@ -871,6 +911,22 @@ func (w *diskWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.size += int64(n)
 	return n, errors.WithStack(err)
+}
+
+var _ PendingReader = (*diskWriter)(nil)
+
+// OpenPending opens a separate read handle on the temp file.
+//
+// The handle survives the rename on commit and the unlink on abort or eviction.
+func (w *diskWriter) OpenPending() (ReadAtCloser, error) {
+	if w.closed {
+		return nil, errors.New("disk writer already closed")
+	}
+	f, err := os.Open(w.tempPath)
+	if err != nil {
+		return nil, errors.Wrap(err, "open pending disk object")
+	}
+	return f, nil
 }
 
 func (w *diskWriter) Abort(err error) error {

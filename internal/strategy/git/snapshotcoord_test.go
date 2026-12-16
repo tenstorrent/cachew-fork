@@ -168,10 +168,10 @@ func TestColdSnapshotSkipPreservesCompletion(t *testing.T) {
 				config:               Config{SnapshotInterval: time.Hour, SnapshotMaxAge: time.Hour},
 				cache:                c,
 				cloneManager:         manager,
-				snapshotCoord:        coord,
 				metrics:              newGitMetrics(ctx, Config{}, logging.FromContext(ctx)),
 				coldPreparationDelay: func() time.Duration { return 0 },
 			}
+			s.snapshotCoord.Store(coord)
 			s.snapshotJobsScheduled.Store(upstream, true)
 			assert.NoError(t, s.prepareColdSnapshot(ctx, repo))
 			assert.Equal(t, 3, c.probes)
@@ -265,8 +265,7 @@ func TestSnapshotCoordinatorUnchanged(t *testing.T) {
 
 	assert.NoError(t, coords[0].Complete("snapshot", upstream, "abc123"))
 
-	// Peers share the record: same commit within maxAge skips, everything
-	// else regenerates.
+	// Peers share the record: same commit within maxAge skips, everything else regenerates.
 	clock = clock.Add(12 * time.Hour)
 	assert.True(t, coords[1].Unchanged("snapshot", upstream, "abc123", maxAge))
 	assert.False(t, coords[1].Unchanged("snapshot", upstream, "def456", maxAge))
@@ -383,15 +382,13 @@ func TestSnapshotCoordinatorSkipSuppressesPeersForInterval(t *testing.T) {
 	// A skip is not a completion, so it never validates an unchanged check.
 	assert.False(t, coords[1].Unchanged("snapshot", upstream, "abc123", 24*time.Hour))
 
-	// But it counts as freshness for claiming: unchanged repos get one
-	// fetch-and-check per interval, not one per replica.
+	// But it counts as freshness for claiming: one fetch-and-check per interval, not one per replica.
 	clock = clock.Add(time.Minute)
 	claimed, err = coords[1].Claim("snapshot", upstream, time.Hour)
 	assert.NoError(t, err)
 	assert.False(t, claimed)
 
-	// Once the interval elapses a peer claims again, well before the claim
-	// TTL would have allowed had the claim lingered.
+	// Once the interval elapses a peer claims again, well before a lingering claim's TTL would allow.
 	clock = clock.Add(time.Hour)
 	claimed, err = coords[1].Claim("snapshot", upstream, time.Hour)
 	assert.NoError(t, err)
@@ -406,8 +403,7 @@ func TestSnapshotCoordinatorFailedGenerationDoesNotMarkFresh(t *testing.T) {
 	claimed, err := coords[0].Claim("snapshot", upstream, time.Hour)
 	assert.NoError(t, err)
 	assert.True(t, claimed)
-	// Generation fails: Complete is never called. After the claim expires the
-	// peer generates instead of waiting a full interval.
+	// Generation fails without Complete, so after the claim expires the peer generates without waiting an interval.
 	clock = clock.Add(snapshotClaimTTL)
 	claimed, err = coords[1].Claim("snapshot", upstream, time.Hour)
 	assert.NoError(t, err)
@@ -457,7 +453,8 @@ func TestSnapshotSchedule(t *testing.T) {
 	assert.Equal(t, time.Duration(0), delay)
 	assert.Equal(t, time.Hour, interval)
 
-	coordinated := &Strategy{snapshotCoord: newTestSnapshotCoordinators(t, time.Now, 1)[0]}
+	coordinated := &Strategy{}
+	coordinated.snapshotCoord.Store(newTestSnapshotCoordinators(t, time.Now, 1)[0])
 	for range 100 {
 		delay, interval = coordinated.snapshotSchedule(time.Hour)
 		assert.True(t, delay >= 0 && delay < snapshotStartupSpread)

@@ -13,6 +13,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 	"github.com/tenstorrent/internal-cachew/internal/metadatadb"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
@@ -285,7 +286,7 @@ func TestLoadAPIV1Block(t *testing.T) {
 			metadatadb.RegisterMemory(mr)
 			sr := strategy.NewRegistry()
 			strategy.RegisterAPIV1(sr, nil)
-			strategy.RegisterHermit(sr)
+			strategy.RegisterHermit(sr, spool.NewProvider(t.Context(), spool.Config{Dir: t.TempDir()}, func(err error) { t.Error(err) }))
 
 			ctx := logging.ContextWithLogger(context.Background(), slog.Default())
 			_, _, err = Load(ctx, cr, mr, sr, ast, http.NewServeMux(), nil)

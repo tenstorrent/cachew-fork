@@ -28,6 +28,7 @@ func Register(r *strategy.Registry, cloneManager gitclone.ManagerProvider, authz
 	})
 }
 
+// Config sets the upstream module proxy and the module path patterns fetched privately via git.
 type Config struct {
 	Proxy        string   `hcl:"proxy,optional" help:"Upstream Go module proxy URL (defaults to proxy.golang.org)" default:"https://proxy.golang.org"`
 	PrivatePaths []string `hcl:"private-paths,optional" help:"Module path patterns for private repositories"`
@@ -35,6 +36,7 @@ type Config struct {
 	DisablePrivateModuleAuthz bool `hcl:"disable-private-module-authz,optional" help:"Disable per-request client authorization of private module reads (/gomod/<private module>/@v/...). Independent of the git strategy's disable-upstream-authz. Unsafe: any client that can reach the module proxy can then download the full source of every private repository matching private-paths." default:"false"`
 }
 
+// Strategy is a caching Go module proxy that fetches private modules via git and others from the upstream proxy.
 type Strategy struct {
 	config       Config
 	cache        cache.Cache

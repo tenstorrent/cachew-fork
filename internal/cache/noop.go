@@ -8,14 +8,12 @@ import (
 	"time"
 )
 
-// noOpCache is a cache implementation that doesn't cache anything.
-// It always returns cache misses and discards writes.
-// Useful for pass-through handlers that shouldn't cache.
+// noOpCache always misses and discards writes, for pass-through handlers that shouldn't cache.
 type noOpCache struct{}
 
 // NoOpCache returns a cache that doesn't cache anything.
-// All Open() calls return os.ErrNotExist (cache miss).
-// All Create() calls return a writer that discards data.
+//
+// Open returns os.ErrNotExist (cache miss) and Create returns a writer that discards data.
 func NoOpCache() Cache {
 	return &noOpCache{}
 }
@@ -33,6 +31,10 @@ func (n *noOpCache) Open(_ context.Context, _ Key, _ ...Option) (io.ReadCloser, 
 func (n *noOpCache) Create(_ context.Context, _ Key, _ http.Header, _ time.Duration, _ ...Option) (Writer, error) {
 	// Return a discard writer that does nothing
 	return &noOpWriter{}, nil
+}
+
+func (n *noOpCache) UpdateMetadata(_ context.Context, _ Key, _ http.Header, _ time.Duration, _ ...Option) error {
+	return os.ErrNotExist
 }
 
 func (n *noOpCache) Delete(_ context.Context, _ Key) error {

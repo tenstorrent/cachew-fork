@@ -36,6 +36,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/metadatadb"
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 	"github.com/tenstorrent/internal-cachew/internal/snapshot"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
@@ -48,12 +49,17 @@ const minimumGitLFSVersion = "v3.8.1"
 //nolint:gochecknoglobals // The executable and its version are process-wide.
 var gitLFSVersionCheck = sync.OnceValue(checkGitLFSVersion)
 
-func Register(r *strategy.Registry, scheduler jobscheduler.Provider, cloneManagerProvider gitclone.ManagerProvider, tokenManagerProvider githubapp.TokenManagerProvider, authz *repoauthz.Authorizer) {
+func Register(r *strategy.Registry, scheduler jobscheduler.Provider, cloneManagerProvider gitclone.ManagerProvider, tokenManagerProvider githubapp.TokenManagerProvider, spools spool.Provider, authz *repoauthz.Authorizer) {
 	strategy.Register(r, "git", "Caches Git repositories, including tarball snapshots.", func(ctx context.Context, config Config, cache cache.Cache, mux strategy.Mux) (*Strategy, error) {
-		return New(ctx, config, scheduler, cache, mux, cloneManagerProvider, tokenManagerProvider, authz)
+		registry, err := spools()
+		if err != nil {
+			return nil, errors.Wrap(err, "create spool registry")
+		}
+		return New(ctx, config, scheduler, cache, mux, cloneManagerProvider, tokenManagerProvider, registry, authz)
 	})
 }
 
+// Config configures snapshot, repack, compression, and request size behaviour of the git strategy.
 type Config struct {
 	SnapshotInterval       time.Duration `hcl:"snapshot-interval,optional" help:"How often to generate tar.zstd workstation snapshots. 0 disables snapshots." default:"0"`
 	SnapshotMaxAge         time.Duration `hcl:"snapshot-max-age,optional" help:"How long an unchanged snapshot (same HEAD commit) may be served before regeneration. Requires shared metadata; keep well below the cache max-ttl. 0 regenerates every interval." default:"24h"`
@@ -63,6 +69,7 @@ type Config struct {
 	StartupMaintenance     bool          `hcl:"startup-maintenance,optional" help:"Run one prune and repack over every mirror discovered at startup, immediately after its startup fetch, instead of waiting out prune-interval's per-mirror stagger. Each enabled operation still obeys its own interval switch, so this only moves the first run earlier and never enables an operation that is otherwise off. Intended for observing a change to the prune or repack path on a real mirror set: the periodic stagger exists to keep a restart from queueing a full-pack rewrite for every mirror at once, and this deliberately gives that up, so a large mirror set pays every mirror's rewrite in one window. Readiness is unaffected because the pass is queued rather than run inline, but it competes with client traffic for the same scheduler pool and holds each mirror's fetch exclusion while pruning it." default:"false"`
 	ZstdThreads            int           `hcl:"zstd-threads,optional" help:"Threads for zstd compression/decompression. 0 = all CPU cores; useful for short-lived CLI invocations but risky on a long-running server where multiple snapshot/restore operations can run concurrently." default:"4"`
 	BundleCacheTTL         time.Duration `hcl:"bundle-cache-ttl,optional" help:"TTL of cached server-side git bundles." default:"2h"`
+	MaxRequestBodyMB       int           `hcl:"max-request-body-mb,optional" help:"Maximum size in megabytes of git request bodies that are buffered in memory (upload-pack negotiation and ensure-refs). Pushes and other requests streamed to upstream are not limited. 0 disables the limit." default:"100"`
 
 	SnapshotFilters map[string]string `hcl:"snapshot-filters,optional" help:"Per-repository git partial-clone filter applied to workstation snapshots, keyed by host/org/repo (e.g. {\"github.com/org/repo\": \"blob:none\"}). Filtered snapshots contain full history metadata but only the blobs needed for the HEAD checkout; clients lazily fetch historical blobs through cachew on demand."`
 
@@ -118,9 +125,10 @@ func (s *swappableTransport) set(rt http.RoundTripper) { s.delegate.Store(&rt) }
 
 func (s *swappableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := (*s.delegate.Load()).RoundTrip(req)
-	return resp, errors.WithStack(err)
+	return resp, errors.Wrap(err, "github app token")
 }
 
+// Strategy serves Git smart HTTP and snapshot requests under /git/ from local mirrors of upstream repositories.
 type Strategy struct {
 	config                    Config
 	cache                     cache.Cache
@@ -130,16 +138,17 @@ type Strategy struct {
 	ctx                       context.Context
 	scheduler                 jobscheduler.Scheduler
 	spoolsMu                  sync.Mutex
-	spools                    map[string]*RepoSpools
-	serviceToken              func(ctx context.Context, org string) (string, error) // nil when no GitHub App is configured
-	snapshotMu                sync.Map                                              // keyed by upstream URL, values are *sync.Mutex
-	snapshotSpools            sync.Map                                              // keyed by upstream URL, values are *snapshotSpoolEntry
-	coldSnapshotMu            sync.Map                                              // keyed by upstream URL, values are *coldSnapshotEntry
-	deferredRestoreOnce       sync.Map                                              // keyed by upstream URL, ensures at most one deferred restore per repo
-	forcedFetches             sync.Map                                              // keyed by upstream URL, ensures at most one cooldown-bypassing fetch is queued per repo
-	pendingFetches            sync.Map                                              // keyed by upstream URL, ensures at most one ordinary background fetch is queued per repo
-	pendingStartupMaintenance sync.Map                                              // keyed by upstream URL, present while a startup-maintenance pass is queued but not yet started
-	commitGraphRepairs        sync.Map                                              // keyed by upstream URL, ensures at most one inline commit-graph repair runs per repo
+	spoolRegistry             *spool.Registry
+	spools                    map[string]*spool.Group                                                         // upload-pack responses per upstream URL, kept until its clone ends
+	serviceToken              func(ctx context.Context, org string) (token, installationID string, err error) // nil when no GitHub App is configured
+	snapshotMu                sync.Map                                                                        // keyed by upstream URL, values are *sync.Mutex
+	snapshotSpools            *spool.Group                                                                    // keyed by upstream URL
+	coldSnapshotMu            sync.Map                                                                        // keyed by upstream URL, values are *coldSnapshotEntry
+	deferredRestoreOnce       sync.Map                                                                        // keyed by upstream URL, ensures at most one deferred restore per repo
+	forcedFetches             sync.Map                                                                        // keyed by upstream URL, ensures at most one cooldown-bypassing fetch is queued per repo
+	pendingFetches            sync.Map                                                                        // keyed by upstream URL, ensures at most one ordinary background fetch is queued per repo
+	pendingStartupMaintenance sync.Map                                                                        // keyed by upstream URL, present while a startup-maintenance pass is queued but not yet started
+	commitGraphRepairs        sync.Map                                                                        // keyed by upstream URL, ensures at most one inline commit-graph repair runs per repo
 	bundleBuilds              sync.Map
 	snapshotJobsScheduled     sync.Map
 	repackJobsScheduled       sync.Map
@@ -147,14 +156,15 @@ type Strategy struct {
 	coldPreparationDelay      func() time.Duration
 	metrics                   *gitMetrics
 	storage                   *storageMetrics
-	repoCounts                *RepoCounts
-	snapshotCoord             *SnapshotCoordinator
-	metadataWired             chan struct{} // closed by SetMetadataStore; gates warm-up
-	wiredOnce                 sync.Once
-	ready                     atomic.Bool
-	warmed                    chan struct{} // closed once warm-up has discovered the existing mirrors
-	authz                     *repoauthz.Authorizer
-	packThreads               *packThreadBudget // nil when pack-thread-budget is disabled
+	// Set by SetMetadataStore after New returns, while goroutines may already read them.
+	repoCounts    atomic.Pointer[RepoCounts]
+	snapshotCoord atomic.Pointer[SnapshotCoordinator]
+	metadataWired chan struct{} // closed by SetMetadataStore; gates warm-up
+	wiredOnce     sync.Once
+	ready         atomic.Bool
+	warmed        chan struct{} // closed once warm-up has discovered the existing mirrors
+	authz         *repoauthz.Authorizer
+	packThreads   *packThreadBudget // nil when pack-thread-budget is disabled
 }
 
 // validateAndDefaultConfig applies defaults and validates prerequisites (git,
@@ -201,6 +211,7 @@ func validateAndDefaultConfig(config Config) (Config, error) {
 	return config, nil
 }
 
+// New creates the git strategy and registers its /git/ routes, failing if required binaries are missing.
 func New(
 	ctx context.Context,
 	config Config,
@@ -209,6 +220,7 @@ func New(
 	mux strategy.Mux,
 	cloneManagerProvider gitclone.ManagerProvider,
 	tokenManagerProvider githubapp.TokenManagerProvider,
+	spools *spool.Registry,
 	authz *repoauthz.Authorizer,
 	opts ...Option,
 ) (*Strategy, error) {
@@ -264,25 +276,30 @@ func New(
 	}
 
 	s := &Strategy{
-		config:        config,
-		cache:         cache,
-		cloneManager:  cloneManager,
-		transport:     transport,
-		authz:         authz,
-		ctx:           ctx,
-		scheduler:     scheduler.WithQueuePrefix("git"),
-		spools:        make(map[string]*RepoSpools),
-		metrics:       m,
-		storage:       newStorageMetrics(),
-		packThreads:   registerPackThreadBudget(newPackThreadBudget(config.PackThreadBudget, cloneManager.Config().PackThreads)),
-		metadataWired: make(chan struct{}),
-		warmed:        make(chan struct{}),
+		config:         config,
+		cache:          cache,
+		cloneManager:   cloneManager,
+		transport:      transport,
+		authz:          authz,
+		ctx:            ctx,
+		scheduler:      scheduler.WithQueuePrefix("git"),
+		spoolRegistry:  spools,
+		spools:         make(map[string]*spool.Group),
+		snapshotSpools: spools.NewGroup(spool.ReleaseCompleted),
+		metrics:        m,
+		storage:        newStorageMetrics(),
+		packThreads:    registerPackThreadBudget(newPackThreadBudget(config.PackThreadBudget, cloneManager.Config().PackThreads)),
+		metadataWired:  make(chan struct{}),
+		warmed:         make(chan struct{}),
 		coldPreparationDelay: func() time.Duration {
 			return rand.N(coldPreparationSpread) //nolint:gosec // The delay does not protect sensitive data.
 		},
 	}
 	if tokenManager != nil {
-		s.serviceToken = tokenManager.GetTokenForOrg
+		s.serviceToken = func(ctx context.Context, org string) (string, string, error) {
+			token, installation, err := tokenManager.GetTokenForOrgWithInstallation(ctx, org)
+			return token, installation.ID, errors.Wrap(err, "github app token")
+		}
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -294,29 +311,26 @@ func New(
 	// populated cloneManager, so the sampler scans again as soon as warm-up
 	// closes s.warmed rather than reporting no mirrors until its next tick.
 	s.scheduleStorageSampler()
-	// Run startup fetches in the background so the HTTP listener (and
-	// /_liveness) come up immediately. /_readiness gates on Ready() so the
-	// Service load balancer holds traffic until warming completes.
+	// Warm up in the background so the HTTP listener and /_liveness come up immediately.
+	//
+	// /_readiness gates on Ready(), so the load balancer holds traffic until warming completes.
 	go func() {
 		warmCtx := context.WithoutCancel(ctx)
-		// Coordination only matters when warm-up will schedule snapshot
-		// jobs; with snapshots disabled, warm immediately.
+		// Only snapshot jobs need coordination, so with snapshots disabled, warm immediately.
 		if s.config.SnapshotInterval > 0 {
-			// Wait for SetMetadataStore so warm-up never schedules snapshot
-			// jobs before cross-replica coordination is installed.
-			// config.Load wires every MetadataConsumer immediately after
-			// construction.
+			// Wait for SetMetadataStore so snapshot jobs never run before cross-replica coordination exists.
+			//
+			// config.Load wires every MetadataConsumer immediately after construction.
 			select {
 			case <-s.metadataWired:
 			case <-ctx.Done():
 				return
 			}
-			// Sync shared coordination state before scheduling so the first
-			// claim decisions don't run against an empty local view. Bounded
-			// and fail-open (coordination is advisory) so a slow metadata
-			// backend can't wedge readiness.
+			// Sync coordination state first so early claim decisions don't see an empty local view.
+			//
+			// Bounded and fail-open (coordination is advisory) so a slow metadata backend can't wedge readiness.
 			primeCtx, cancel := context.WithTimeout(warmCtx, time.Minute)
-			if err := s.snapshotCoord.Prime(primeCtx); err != nil {
+			if err := s.snapshotCoord.Load().Prime(primeCtx); err != nil {
 				logger.WarnContext(warmCtx, "Failed to prime snapshot coordination state", "error", err)
 			}
 			cancel()
@@ -380,22 +394,22 @@ func (s *Strategy) Ready() bool {
 	return s.ready.Load()
 }
 
-// SetMetadataStore enables the per-repo clone histogram (and schedules its
-// daily reaper) and cross-replica snapshot generation coordination. Called by
-// config.Load after the metadata backend is built. It also releases the
-// warm-up goroutine, which waits for wiring so warmed repos are scheduled
-// with coordination in place.
+// SetMetadataStore enables the per-repo clone histogram, its daily reaper, and cross-replica snapshot coordination.
+//
+// config.Load calls it after building the metadata backend. It also releases the warm-up goroutine, which waits so
+// warmed repos are scheduled with coordination in place.
 func (s *Strategy) SetMetadataStore(store *metadatadb.Store) {
 	defer s.wiredOnce.Do(func() { close(s.metadataWired) })
 	if store == nil {
 		return
 	}
-	s.snapshotCoord = NewSnapshotCoordinator(store.Namespace("git"))
-	s.repoCounts = NewRepoCounts(store.Namespace("git"))
+	s.snapshotCoord.Store(NewSnapshotCoordinator(store.Namespace("git")))
+	repoCounts := NewRepoCounts(store.Namespace("git"))
+	s.repoCounts.Store(repoCounts)
 	logging.FromContext(s.ctx).InfoContext(s.ctx, "Per-repo clone histogram enabled",
-		"retention_days", s.repoCounts.retentionDays)
+		"retention_days", repoCounts.retentionDays)
 	s.scheduler.SubmitPeriodicJob("repo-counts-reaper", "reap-repo-counts", defaultRepoCountsReapInterval, func(ctx context.Context) error {
-		deleted, err := s.repoCounts.Reap()
+		deleted, err := repoCounts.Reap()
 		if err != nil {
 			return err
 		}
@@ -634,10 +648,9 @@ func (s *Strategy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only handle known git smart protocol operations locally (info/refs
-	// discovery and git-upload-pack negotiation). Everything else (LFS API
-	// requests, unknown paths, etc.) is forwarded to upstream so it isn't
-	// mistakenly treated as a clone/fetch.
+	// Only info/refs and git-upload-pack are handled locally.
+	//
+	// Everything else, such as LFS API requests, goes upstream so it isn't mistaken for a clone or fetch.
 	if isGitRequest(pathValue) {
 		s.metrics.recordRequest(ctx, gitRequestType(pathValue))
 		s.handleGitRequest(w, r, host, pathValue)
@@ -652,6 +665,10 @@ func (s *Strategy) handleRequest(w http.ResponseWriter, r *http.Request) {
 func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host, pathValue string) {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
+
+	if !s.limitRequestBody(w, r) {
+		return
+	}
 
 	repoPath := ExtractRepoPath(pathValue)
 	upstreamURL := "https://" + host + "/" + repoPath
@@ -676,7 +693,7 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 	if isClone, cerr := RequestIsClone(pathValue, r); cerr != nil {
 		logger.WarnContext(ctx, "Failed to inspect upload-pack body for clone counting", "error", cerr)
 	} else if isClone {
-		if err := s.repoCounts.IncrementClone(upstreamURL); err != nil {
+		if err := s.repoCounts.Load().IncrementClone(upstreamURL); err != nil {
 			logger.WarnContext(ctx, "Failed to increment repo clone count", "error", err)
 		}
 	}
@@ -700,7 +717,9 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 
 	switch state {
 	case gitclone.StateReady:
-		if err := s.serveReadyRepo(w, r, repo, host, pathValue, isInfoRefs); err != nil {
+		if err := s.serveReadyRepo(w, r, repo, host, pathValue, isInfoRefs); requestTooLarge(err) {
+			writeRequestTooLarge(w, r)
+		} else if err != nil {
 			logger.ErrorContext(ctx, "Failed to serve from local mirror", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 		}
@@ -712,14 +731,16 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 				return s.startClone(ctx, repo)
 			})
 		}
-		if err := s.serveWithSpool(w, r, host, pathValue, upstreamURL); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				cachewhttputil.ErrorResponse(w, r, http.StatusRequestEntityTooLarge, "request body too large")
-				return
+		if err := s.serveWithSpool(w, r, host, pathValue, upstreamURL); requestTooLarge(err) {
+			writeRequestTooLarge(w, r)
+		} else if err != nil {
+			logger.WarnContext(ctx, "Spooled upload-pack response truncated", "error", err)
+			// Headers are already sent, so abort the connection.
+			//
+			// A cleanly ended chunked body would make git mistake a truncated pack for a whole one.
+			if ctx.Err() == nil {
+				panic(http.ErrAbortHandler)
 			}
-			logger.WarnContext(ctx, "Spool failed, forwarding to upstream", "error", err)
-			s.forwardToUpstream(w, r, host, pathValue)
 		}
 	}
 }
@@ -859,8 +880,10 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 		}
 	}
 
-	fallback := s.serveFromBackend(w, r, repo)
-	served := fallback == backendServed || s.serveAfterBackendRepair(w, r, repo, fallback, pathValue, bodyBytes)
+	incremental := strings.HasSuffix(pathValue, "/git-upload-pack") && uploadPackBodyHasHaves(r.Header, bodyBytes)
+	fallback := s.serveFromBackend(w, r, repo, incremental)
+	served := fallback == backendServed ||
+		s.serveAfterBackendRepair(w, r, repo, fallback, pathValue, bodyBytes, incremental)
 	if outcome := incrementalOutcomeAfterServe(incrementalOutcome, fallback, served); outcome != "" {
 		recordIncremental(outcome)
 	}
@@ -874,7 +897,7 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 // back, then re-serves from it. It reports whether the response reached the
 // client; false means the caller must forward upstream.
 func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository,
-	fallback backendFallback, pathValue string, bodyBytes []byte) bool {
+	fallback backendFallback, pathValue string, bodyBytes []byte, incremental bool) bool {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
 
@@ -889,7 +912,7 @@ func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Reques
 				"upstream", repo.UpstreamURL(), "error", err)
 			return false
 		}
-		if s.reserveFromBackend(w, r, repo, bodyBytes) {
+		if s.reserveFromBackend(w, r, repo, bodyBytes, incremental) {
 			logger.InfoContext(ctx, "Served from mirror after rewriting stale commit-graph", "path", pathValue)
 			return true
 		}
@@ -898,12 +921,13 @@ func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 
-	// The missing object is usually a commit the stale mirror has not fetched
-	// yet; fetching is far cheaper than proxying the whole pack from upstream.
+	// The missing object is usually a commit the mirror hasn't fetched yet.
+	//
+	// Fetching it is far cheaper than proxying the whole pack from upstream.
 	if _, err := s.doFetchReporting(ctx, repo); err != nil {
 		logger.WarnContext(ctx, "Fetch after 'not our ref' failed, forwarding to upstream", "upstream", repo.UpstreamURL(),
 			"error", err)
-	} else if s.reserveFromBackend(w, r, repo, bodyBytes) {
+	} else if s.reserveFromBackend(w, r, repo, bodyBytes, incremental) {
 		logger.InfoContext(ctx, "Served from mirror after fetching object missing for 'not our ref'", "path", pathValue)
 		return true
 	}
@@ -914,11 +938,11 @@ func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Reques
 // reserveFromBackend replays the buffered request body and serves from the
 // mirror again, reporting whether the response reached the client.
 func (s *Strategy) reserveFromBackend(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository,
-	bodyBytes []byte) bool {
+	bodyBytes []byte, incremental bool) bool {
 	if bodyBytes != nil {
 		replayRequestBody(r, bodyBytes)
 	}
-	return s.serveFromBackend(w, r, repo) == backendServed
+	return s.serveFromBackend(w, r, repo, incremental) == backendServed
 }
 
 func bufferRequestBody(r *http.Request) ([]byte, error) {
@@ -950,10 +974,10 @@ func (s *Strategy) forwardWithBody(w http.ResponseWriter, r *http.Request, host,
 	s.forwardToUpstream(w, r, host, pathValue)
 }
 
-// SpoolKeyForRequest returns the spool key for a request, or empty string if the
-// request is not spoolable. For POST requests, the body is hashed to differentiate
-// protocol v2 commands (e.g. ls-refs vs fetch) that share the same URL. The request
-// body is buffered and replaced so it can still be read by the caller.
+// SpoolKeyForRequest returns the spool key for a request, or "" if the request is not spoolable.
+//
+// POST bodies are hashed to tell apart protocol v2 commands (e.g. ls-refs, fetch) that share a URL. The body is buffered
+// and replaced so the caller can still read it.
 func SpoolKeyForRequest(pathValue string, r *http.Request) (string, error) {
 	if !strings.HasSuffix(pathValue, "/git-upload-pack") {
 		return "", nil
@@ -970,45 +994,33 @@ func SpoolKeyForRequest(pathValue string, r *http.Request) (string, error) {
 	return "upload-pack-" + hex.EncodeToString(h[:8]), nil
 }
 
-func spoolDirForURL(mirrorRoot, upstreamURL string) (string, error) {
-	repoPath, err := gitclone.RepoPathFromURL(upstreamURL)
-	if err != nil {
-		return "", errors.Wrap(err, "resolve spool directory")
-	}
-	return filepath.Join(mirrorRoot, ".spools", repoPath), nil
-}
-
-func (s *Strategy) getOrCreateRepoSpools(upstreamURL string) (*RepoSpools, error) {
+func (s *Strategy) uploadPackSpools(upstreamURL string) *spool.Group {
 	s.spoolsMu.Lock()
 	defer s.spoolsMu.Unlock()
-	rp, exists := s.spools[upstreamURL]
-	if exists {
-		return rp, nil
+	group, exists := s.spools[upstreamURL]
+	if !exists {
+		group = s.spoolRegistry.NewGroup(spool.RetainCompleted)
+		s.spools[upstreamURL] = group
 	}
-	dir, err := spoolDirForURL(s.cloneManager.Config().MirrorRoot, upstreamURL)
-	if err != nil {
-		return nil, err
-	}
-	rp = NewRepoSpools(dir)
-	s.spools[upstreamURL] = rp
-	return rp, nil
+	return group
 }
 
-func (s *Strategy) cleanupSpools(upstreamURL string) error {
+// cleanupSpools drops the upload-pack responses kept while upstreamURL was cloning.
+//
+// Later requests are then served from the mirror or upstream.
+func (s *Strategy) cleanupSpools(upstreamURL string) { //nolint:privatedoc // explains why
 	s.spoolsMu.Lock()
-	rp, exists := s.spools[upstreamURL]
-	if exists {
-		delete(s.spools, upstreamURL)
-	}
+	group, exists := s.spools[upstreamURL]
+	delete(s.spools, upstreamURL)
 	s.spoolsMu.Unlock()
-	if rp != nil {
-		if err := rp.Close(); err != nil {
-			return errors.Wrap(err, "clean up spools")
-		}
+	if exists {
+		group.Close()
 	}
-	return nil
 }
 
+// serveWithSpool shares upload-pack responses while the mirror is cloning.
+//
+// An error other than request-too-large means a truncated response.
 func (s *Strategy) serveWithSpool(w http.ResponseWriter, r *http.Request, host, pathValue, upstreamURL string) error {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
@@ -1021,44 +1033,59 @@ func (s *Strategy) serveWithSpool(w http.ResponseWriter, r *http.Request, host, 
 		s.forwardToUpstream(w, r, host, pathValue)
 		return nil
 	}
-
-	rp, err := s.getOrCreateRepoSpools(upstreamURL)
-	if err != nil {
-		return errors.Wrap(err, "resolve spool directory")
-	}
-	spool, isWriter, err := rp.GetOrCreate(key)
-	if err != nil {
-		return errors.Wrap(err, "create spool")
+	var body []byte
+	if r.Body != nil {
+		if body, err = io.ReadAll(r.Body); err != nil {
+			return errors.Wrap(err, "read request body")
+		}
 	}
 
-	if isWriter {
+	// The fill may outlive r, so it gets its own copy of the request and body.
+	fillReq := r.Clone(context.WithoutCancel(ctx))
+	result, err := s.uploadPackSpools(upstreamURL).Serve(w, r, key, func(ctx context.Context, sw *spool.Writer) error {
+		upstreamReq := fillReq.WithContext(ctx)
+		upstreamReq.Body = io.NopCloser(bytes.NewReader(body))
 		logger.DebugContext(ctx, "Spooling upstream response", "key", key, "upstream", upstreamURL)
-		tw := NewSpoolTeeWriter(w, spool)
-		s.forwardToUpstream(tw, r, host, pathValue)
-		spool.MarkComplete()
+		s.forwardToUpstream(sw, upstreamReq, host, pathValue)
 		return nil
-	}
-
-	if spool.Failed() {
-		logger.DebugContext(ctx, "Spool failed, forwarding to upstream", "key", key)
+	})
+	if errors.Is(err, spool.ErrNotShared) {
+		logger.DebugContext(ctx, "Spooled response not shareable, forwarding to upstream", "key", key)
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		s.forwardToUpstream(w, r, host, pathValue)
 		return nil
 	}
-
-	logger.DebugContext(ctx, "Serving from spool", "key", key, "upstream", upstreamURL)
-	if err := spool.ServeTo(w); err != nil {
-		if errors.Is(err, ErrSpoolFailed) {
-			logger.DebugContext(ctx, "Spool failed before response started, forwarding to upstream", "key", key)
-			s.forwardToUpstream(w, r, host, pathValue)
-			return nil
-		}
-		return errors.Wrapf(err, "spool read failed mid-stream for key %s", key)
+	if err != nil {
+		return errors.Wrapf(err, "spool read failed for key %s", key)
+	}
+	if !result.Filled {
+		logger.DebugContext(ctx, "Served from spool", "key", key, "upstream", upstreamURL)
 	}
 	return nil
 }
 
-// isGitRequest reports whether pathValue matches a git smart HTTP protocol
-// endpoint (info/refs discovery or git-upload-pack negotiation).
+func (s *Strategy) limitRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	if s.config.MaxRequestBodyMB <= 0 || r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	limit := int64(s.config.MaxRequestBodyMB) << 20
+	if r.ContentLength > limit {
+		writeRequestTooLarge(w, r)
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	return true
+}
+
+func requestTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func writeRequestTooLarge(w http.ResponseWriter, r *http.Request) {
+	cachewhttputil.ErrorResponse(w, r, http.StatusRequestEntityTooLarge, "request body too large")
+}
+
 func isGitRequest(pathValue string) bool {
 	return strings.HasSuffix(pathValue, "/info/refs") ||
 		strings.HasSuffix(pathValue, "/git-upload-pack")
@@ -1074,6 +1101,7 @@ func gitRequestType(pathValue string) string {
 	return "upload-pack"
 }
 
+// ExtractRepoPath strips Git smart HTTP endpoint suffixes and a trailing .git from a request path.
 func ExtractRepoPath(pathValue string) string {
 	repoPath := pathValue
 	repoPath = strings.TrimSuffix(repoPath, "/info/refs")
@@ -1083,10 +1111,9 @@ func ExtractRepoPath(pathValue string) string {
 	return repoPath
 }
 
-// ensureCloneReady blocks until the repository mirror is ready. If the mirror
-// does not exist yet (StateEmpty), it triggers a clone synchronously. If another
-// goroutine is already cloning (StateCloning), it polls until completion or the
-// context is cancelled. Returns an error if the clone fails or the context is done.
+// ensureCloneReady blocks until the repository mirror is ready.
+//
+// An empty mirror is cloned synchronously. A clone in progress elsewhere is polled until it finishes or ctx is done.
 func (s *Strategy) ensureCloneReady(ctx context.Context, repo *gitclone.Repository) error {
 	for {
 		switch repo.State() {
@@ -1109,10 +1136,9 @@ func (s *Strategy) ensureCloneReady(ctx context.Context, repo *gitclone.Reposito
 }
 
 func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (returnErr error) {
-	// Atomically claim the clone so only one goroutine performs the restore
-	// or clone. Without this gate, concurrent snapshot requests each call
-	// startClone and extract tarballs over the same directory, corrupting
-	// packed-refs and other git metadata.
+	// Atomically claim the clone so only one goroutine restores or clones.
+	//
+	// Otherwise concurrent snapshot requests extract tarballs over the same directory and corrupt git metadata.
 	if !repo.TryStartCloning() {
 		return nil
 	}
@@ -1144,19 +1170,14 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 	} else {
 		logger.InfoContext(ctx, "Mirror snapshot restored, fetching to freshen", "upstream", upstream)
 
-		// Fetch with a generous timeout and no low-speed check: mirror
-		// snapshots can be hours old, so the delta may be very large and
-		// GitHub's server-side pack computation can stall at near-zero
-		// transfer for minutes (same as initial clone).
+		// Stay StateCloning until the fetch succeeds so ensureCloneReady callers never see a stale mirror.
 		//
-		// State remains StateCloning until fetch succeeds so that
-		// concurrent requests (via ensureCloneReady) block rather than
-		// serving from a potentially empty or stale mirror.
+		// FetchLenient has no low-speed check: an hours-old snapshot's delta can be large, and GitHub's pack
+		// computation can stall at near-zero transfer for minutes.
 		if err := repo.FetchLenient(ctx, s.cloneManager.Config().CloneTimeout); err != nil {
 			logger.WarnContext(ctx, "Post-restore fetch failed, discarding snapshot and falling back to clone",
 				"upstream", upstream, "error", err)
-			// The restored snapshot may be corrupt or empty. Remove it and
-			// fall through to a fresh clone so we don't re-upload bad data.
+			// The snapshot may be corrupt, so clone afresh rather than re-upload bad data.
 			if rmErr := os.RemoveAll(repo.Path()); rmErr != nil {
 				repo.ResetToEmpty()
 				return errors.Wrapf(rmErr, "remove corrupt mirror for %s", upstream)
@@ -1164,9 +1185,7 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 		} else {
 			repo.MarkReady()
 
-			if err := s.cleanupSpools(upstream); err != nil {
-				return errors.Wrapf(err, "clean up spools for %s", upstream)
-			}
+			s.cleanupSpools(upstream)
 
 			logger.InfoContext(ctx, "Post-restore fetch completed, serving", "upstream", upstream)
 
@@ -1180,11 +1199,8 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 	cloneStart := time.Now()
 	err := repo.CloneClaimed(ctx)
 
-	// Clean up spools regardless of clone success or failure, so that subsequent
-	// requests either serve from the local backend or go directly to upstream.
-	if cleanupErr := s.cleanupSpools(upstream); cleanupErr != nil {
-		return errors.Wrapf(cleanupErr, "clean up spools for %s", upstream)
-	}
+	// Clean up spools even on failure so later requests use the mirror or upstream directly.
+	s.cleanupSpools(upstream)
 
 	if err != nil {
 		s.metrics.recordOperation(ctx, "clone", "error", "background", time.Since(cloneStart))
@@ -1198,10 +1214,9 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 	return nil
 }
 
-// tryRestoreSnapshot attempts to restore a mirror from an S3 mirror snapshot.
-// Mirror snapshots are bare repositories that can be extracted and used directly
-// without any conversion. The snapshot is extracted into a temporary directory
-// and renamed into place only on success, so a failure can never delete an
+// tryRestoreSnapshot restores a mirror from a cached bare-repository snapshot.
+//
+// It extracts into a temporary directory and renames into place only on success, so a failure never deletes an
 // existing mirror directory.
 func (s *Strategy) tryRestoreSnapshot(ctx context.Context, repo *gitclone.Repository) (returnErr error) {
 	ctx, span := tracer.Start(ctx, "git.restore_snapshot",
@@ -1314,10 +1329,10 @@ func (s *Strategy) submitFetchForce(repo *gitclone.Repository) {
 	})
 }
 
-// freshenMirror synchronously fetches the mirror unless it already fetched
-// within the ref-check interval, bounding upstream load when fallback bundle
-// requests repeat against the same repository.
-func (s *Strategy) freshenMirror(ctx context.Context, repo *gitclone.Repository) error {
+// freshenMirror synchronously fetches the mirror unless it already fetched within the ref-check interval.
+//
+// The interval bounds upstream load when fallback bundle requests repeat against one repository.
+func (s *Strategy) freshenMirror(ctx context.Context, repo *gitclone.Repository) error { //nolint:privatedoc // explains why
 	if !repo.NeedsFetch(s.cloneManager.Config().RefCheckInterval) {
 		return nil
 	}

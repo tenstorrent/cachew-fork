@@ -25,6 +25,25 @@ import (
 	"github.com/tenstorrent/internal-cachew/client"
 )
 
+func TestHTTPClientWithWrappedDefaultTransport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "token", r.Header.Get("Authorization"))
+	}))
+	defer server.Close()
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })                                 //nolint:reassign
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) { //nolint:reassign
+		return nil, errors.New("wrapped default transport used")
+	})
+	c := client.NewHTTPClient(func() http.Header { return http.Header{"Authorization": {"token"}} })
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	assert.NoError(t, err)
+	resp, err := c.Do(r)
+	assert.NoError(t, err)
+	assert.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
 // fakeServer is a minimal /api/v1 backend for exercising the client over HTTP.
 type fakeServer struct {
 	mu      sync.Mutex
@@ -387,6 +406,28 @@ func TestArchiveExtract(t *testing.T) {
 	assert.False(t, slices.Contains(names, "y.log"))
 }
 
+func TestArchiveExtractPreservesOutOfTreeSymlinks(t *testing.T) {
+	src := t.TempDir()
+	links := map[string]string{"abs": "/usr/bin/env", "rel": "../outside"}
+	for name, target := range links {
+		assert.NoError(t, os.Symlink(target, filepath.Join(src, name)))
+	}
+
+	var buf bytes.Buffer
+	assert.NoError(t, client.Archive(t.Context(), &buf, src, []string{"."}, nil, 0))
+
+	dst := filepath.Join(t.TempDir(), "out")
+	assert.NoError(t, client.Extract(t.Context(), &buf, dst, 0))
+
+	got := map[string]string{}
+	for name := range links {
+		target, err := os.Readlink(filepath.Join(dst, name))
+		assert.NoError(t, err)
+		got[name] = target
+	}
+	assert.Equal(t, links, got)
+}
+
 func TestExtractOverReadOnlyTree(t *testing.T) {
 	src := t.TempDir()
 	assert.NoError(t, os.MkdirAll(filepath.Join(src, "pkg", "conf"), 0o755))
@@ -440,7 +481,7 @@ func assertReadOnlyDir(t *testing.T, path string) {
 }
 
 // makeWritable re-adds owner-write under root so t.TempDir cleanup can remove it.
-func makeWritable(t *testing.T, root string) {
+func makeWritable(t *testing.T, root string) { //nolint:privatedoc // explains why
 	t.Helper()
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -620,26 +661,18 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestCreateClosePreservesStatusErrorOnCancelledCtx exercises the
-// masked-403 race in writeCloser.Close: the server has responded with
-// 403 (so wc.done holds *HTTPStatusError) but ctx is cancelled before
-// Close runs. The fix prefers the typed status error over the local
-// ctx-cancelled error so callers can still classify the failure as a
-// permission denial.
+// TestCreateClosePreservesStatusErrorOnCancelledCtx covers the masked-403 race in writeCloser.Close.
+//
+// The server has responded 403 but ctx is cancelled before Close runs; Close must still return the
+// *HTTPStatusError so callers can classify the failure as a permission denial.
 func TestCreateClosePreservesStatusErrorOnCancelledCtx(t *testing.T) {
-	// Controlled transport: signals via responseDone after the response
-	// has been delivered to the client, so the test can cancel ctx with
-	// a deterministic happens-before relative to wc.done being filled.
+	// responseDone lets the test cancel ctx deterministically after wc.done is filled.
 	responseDone := make(chan struct{})
 	httpClient := &http.Client{
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			// Respond 403 without reading the request body. The body is the
-			// io.Pipe reader from Create; reading it would deadlock because
-			// nothing writes to it until Close, and Close is blocked on
-			// wc.done. The real cachew server's behaviour on auth-denial is
-			// equivalent: it can write the response before/without consuming
-			// the body — that's exactly what produces the broken-pipe
-			// symptom in production.
+			// Respond 403 without reading the body, as the real server can on auth denial.
+			//
+			// Reading the io.Pipe body would deadlock: nothing writes to it until Close, which waits on wc.done.
 			resp := &http.Response{
 				StatusCode: http.StatusForbidden,
 				Body:       io.NopCloser(strings.NewReader("")),
@@ -659,11 +692,7 @@ func TestCreateClosePreservesStatusErrorOnCancelledCtx(t *testing.T) {
 	wc, err := c.Create(ctx, client.NewKey("k"), nil, 0)
 	assert.NoError(t, err)
 
-	// Wait until the transport has produced the 403 response. After this
-	// point the goroutine inside Create has run io.Copy + Body.Close +
-	// `wc.done <- &HTTPStatusError{403}`. Cancelling ctx now puts us in
-	// exactly the state the masked-403 bug requires: ctx.Err() != nil at
-	// Close time, *and* a typed status error sitting on wc.done.
+	// Cancelling after the 403 reproduces the bug state: ctx cancelled with *HTTPStatusError on wc.done.
 	<-responseDone
 	cancel()
 
@@ -674,10 +703,7 @@ func TestCreateClosePreservesStatusErrorOnCancelledCtx(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, statusErr.StatusCode)
 }
 
-// TestCreateCloseIdempotent verifies that a second Close call (e.g. a
-// deferred Close after an explicit Abort or a parallel cleanup goroutine)
-// does not deadlock on the drained wc.done channel and returns the same
-// error as the first.
+// TestCreateCloseIdempotent verifies a second Close returns the first's error without deadlocking on wc.done.
 func TestCreateCloseIdempotent(t *testing.T) {
 	httpClient := &http.Client{
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -698,11 +724,7 @@ func TestCreateCloseIdempotent(t *testing.T) {
 	first := wc.Close()
 	assert.NoError(t, first)
 
-	// Second Close must return immediately. Run it in a goroutine with a
-	// generous bound so a regression manifests as a clear timeout failure
-	// rather than hanging the suite — without sync.Once the second caller
-	// would block forever on <-wc.done after the channel was drained by
-	// the first call.
+	// Bound the second Close so a regression fails with a timeout rather than hanging the suite.
 	done := make(chan error, 1)
 	go func() { done <- wc.Close() }()
 	select {

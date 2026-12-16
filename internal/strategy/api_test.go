@@ -12,6 +12,7 @@ import (
 
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
@@ -49,7 +50,7 @@ func TestRegisterRejectsUnrecognizedAttribute(t *testing.T) {
 			assert.True(t, ok)
 
 			sr := strategy.NewRegistry()
-			strategy.RegisterHost(sr)
+			strategy.RegisterHost(sr, spool.NewProvider(t.Context(), spool.Config{Dir: t.TempDir()}, func(err error) { t.Error(err) }))
 
 			_, err = sr.Create(ctx, "host", block, memCache, http.NewServeMux(), nil)
 			if tt.expectErr == "" {

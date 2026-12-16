@@ -169,9 +169,9 @@ func TestDirectUpstreamCredentials(t *testing.T) {
 			gotOrg := ""
 			s := &Strategy{}
 			if !tt.noServiceToken {
-				s.serviceToken = func(_ context.Context, org string) (string, error) {
+				s.serviceToken = func(_ context.Context, org string) (string, string, error) {
 					gotOrg = org
-					return token, nil
+					return token, "", nil
 				}
 			}
 

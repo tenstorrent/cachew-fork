@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alecthomas/errors"
@@ -19,8 +20,9 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/metadatadb"
 )
 
-// listing is one tick's full-prefix LIST. newest is the aging reference
-// clock; start is monotonic, compared only against cache insert times.
+// listing is one tick's full-prefix LIST.
+//
+// newest is the aging reference clock; start is monotonic, compared only against cache insert times.
 type listing struct {
 	entries map[string]time.Time
 	newest  time.Time
@@ -49,48 +51,67 @@ func (n *namespace) flush(ctx context.Context) error {
 	}
 }
 
-// flushTick runs a tick under the Flush caller's context so an expired
-// deadline aborts it promptly instead of occupying the loop, while backend
-// Close still cancels it.
-func (n *namespace) flushTick(ctx context.Context) error {
-	// Carry the backend logger so the tick logs like a background tick even
-	// when the Flush caller's context has none, while keeping the caller's
-	// deadline for cancellation.
-	ctx = logging.ContextWithLogger(ctx, logging.FromContext(n.b.ctx))
-	tickCtx, cancel := context.WithCancel(ctx)
+// flushTick runs one tick for a batch of Flush requests and replies to each.
+//
+// The tick's LIST starts after every request in the batch was sent, so it satisfies all of them. It aborts once every
+// caller has given up, so an abandoned Flush cannot occupy the loop, while backend Close still cancels it.
+func (n *loopState) flushTick(reqs []flushReq) { //nolint:privatedoc // explains why
+	// Use the backend logger, since the Flush caller's context may have none.
+	tickCtx, cancel := context.WithCancel(logging.ContextWithLogger(context.Background(), logging.FromContext(n.b.ctx)))
 	defer cancel()
 	stop := context.AfterFunc(n.b.ctx, cancel)
 	defer stop()
+	var waiting atomic.Int64
+	waiting.Store(int64(len(reqs)))
+	for _, req := range reqs {
+		stopReq := context.AfterFunc(req.ctx, func() {
+			if waiting.Add(-1) == 0 {
+				cancel()
+			}
+		})
+		defer stopReq()
+	}
 	_, err := n.tick(tickCtx)
-	return err
+	for _, req := range reqs {
+		req.reply <- err
+	}
 }
 
-// maxConsecutiveFlushes bounds the Flush priority so sustained Flush traffic
-// cannot starve the background ladder forever.
+func (n *namespace) drainFlushes(reqs []flushReq) []flushReq {
+	for {
+		select {
+		case req := <-n.flushCh:
+			reqs = append(reqs, req)
+		default:
+			return reqs
+		}
+	}
+}
+
+// maxConsecutiveFlushes bounds Flush priority so sustained Flush traffic cannot starve the background ladder forever.
 const maxConsecutiveFlushes = 16
 
-// runLoop serializes all ticks for the namespace; only background ticks run
-// the compaction/probe ladder, so a Flush never sleeps a jitter delay.
+// runLoop serializes the namespace's ticks; only background ticks run the ladder, so Flush never sleeps on jitter.
 func (n *namespace) runLoop() {
 	defer n.b.wg.Done()
 	logger := logging.FromContext(n.b.ctx)
+	loop := &loopState{namespace: n}
 	background := func() {
-		lst, err := n.tick(n.b.ctx)
+		lst, err := loop.tick(n.b.ctx)
 		if err != nil {
 			logger.WarnContext(n.b.ctx, "metadata sync tick failed", "namespace", n.name, "error", err)
 			return
 		}
 		// Ladder failures cost staleness only; conditions re-derive next tick.
-		if err := n.ladder(n.b.ctx, lst); err != nil {
+		if err := loop.ladder(n.b.ctx, lst); err != nil {
 			logger.WarnContext(n.b.ctx, "metadata compaction failed", "namespace", n.name, "error", err)
 		}
 	}
 
-	// Immediate first tick so a restarted replica converges without waiting
-	// a full interval. A Flush-created namespace skips this: its own tick is
-	// the initial convergence and runs under the caller's deadline, so this
-	// background tick under n.b.ctx cannot wedge the loop past an abandoned
-	// Flush.
+	// An immediate first tick lets a restarted replica converge without waiting a full interval.
+	//
+	// A Flush-created namespace skips it: its own tick, under the caller's deadline, is the initial convergence, so a
+	// background tick under n.b.ctx cannot wedge the loop past an abandoned Flush.
 	if n.runInitialTick {
 		background()
 	}
@@ -103,7 +124,7 @@ func (n *namespace) runLoop() {
 		if flushes < maxConsecutiveFlushes {
 			select {
 			case req := <-n.flushCh:
-				req.reply <- n.flushTick(req.ctx)
+				loop.flushTick(n.drainFlushes([]flushReq{req}))
 				flushes++
 				continue
 			default:
@@ -116,7 +137,7 @@ func (n *namespace) runLoop() {
 			flushes = 0
 			background()
 		case req := <-n.flushCh:
-			req.reply <- n.flushTick(req.ctx)
+			loop.flushTick(n.drainFlushes([]flushReq{req}))
 			flushes++
 		case <-n.b.ctx.Done():
 			return
@@ -124,15 +145,13 @@ func (n *namespace) runLoop() {
 	}
 }
 
-// tick is one sync pass, aborting at the first failure; the next tick
-// self-heals.
-func (n *namespace) tick(ctx context.Context) (*listing, error) {
+// tick is one sync pass, aborting at the first failure; the next tick self-heals.
+func (n *loopState) tick(ctx context.Context) (*listing, error) { //nolint:privatedoc // documents a non-obvious contract
 	lst, err := n.list(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "list segments")
 	}
-	// LIST must precede the rollup GET: the rollup is then at least as new
-	// as the listing, so a rebuild can never have a coverage hole.
+	// LIST before the rollup GET makes the rollup at least as new as the listing, so a rebuild has no coverage hole.
 	if err := n.refreshRollup(ctx); err != nil {
 		return nil, errors.Wrap(err, "refresh rollup")
 	}
@@ -156,15 +175,14 @@ func (n *namespace) list(ctx context.Context) (*listing, error) {
 			lst.newest = obj.LastModified
 		}
 	}
-	// minio-go closes the channel without error on mid-listing cancellation;
-	// a truncated listing must never count as successful.
+	// minio-go closes the channel without error on mid-listing cancellation; a truncated listing must never succeed.
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	return lst, nil
 }
 
-func (n *namespace) refreshRollup(ctx context.Context) error {
+func (n *loopState) refreshRollup(ctx context.Context) error {
 	opts := minio.GetObjectOptions{}
 	if n.rollup != nil {
 		if err := opts.SetMatchETagExcept(n.rollup.etag); err != nil {
@@ -192,13 +210,14 @@ func (n *namespace) refreshRollup(ctx context.Context) error {
 	return n.adoptRollup(info.ETag, data)
 }
 
-func (n *namespace) adoptRollup(etag string, data []byte) error {
+func (n *loopState) adoptRollup(etag string, data []byte) error {
 	var body rollupBody
 	if err := json.Unmarshal(data, &body); err != nil {
 		return errors.Wrap(err, "unmarshal rollup")
 	}
-	// Validate the inner state now so replay can rely on it: a tampered
-	// rollup aborts the tick rather than silently serving empty state.
+	// Validate the inner state now so replay can rely on it.
+	//
+	// A tampered rollup aborts the tick rather than silently serving empty state.
 	if _, err := unmarshalState(body.State); err != nil {
 		return errors.Wrap(err, "unmarshal rollup state")
 	}
@@ -206,9 +225,8 @@ func (n *namespace) adoptRollup(etag string, data []byte) error {
 	return nil
 }
 
-// seed creates the initial rollup — legacy state or empty, zero mark — so
-// "no rollup exists" is a once-per-namespace transient.
-func (n *namespace) seed(ctx context.Context) error {
+// seed creates the initial rollup (legacy state or empty, zero mark) so a missing rollup happens once per namespace.
+func (n *loopState) seed(ctx context.Context) error {
 	state, err := n.readLegacy(ctx)
 	if err != nil {
 		return errors.Wrap(err, "read legacy state")
@@ -237,9 +255,9 @@ func (n *namespace) seed(ctx context.Context) error {
 	return errors.Wrap(n.refreshRollup(ctx), "adopt winning seed")
 }
 
-// readLegacy fetches the pre-journal state object, returning (nil, nil) when
-// absent or corrupt. Only a complete read counts as corrupt: a truncated body
-// is a read error that aborts the tick, so a mid-body connection reset cannot
+// readLegacy fetches the pre-journal state object, returning (nil, nil) when absent or corrupt.
+//
+// Only a complete read counts as corrupt; a truncated body aborts the tick, so a mid-body connection reset cannot
 // shadow intact legacy state.
 func (n *namespace) readLegacy(ctx context.Context) ([]byte, error) {
 	obj, err := n.b.client.GetObject(ctx, n.b.bucket, n.legacyKey(), minio.GetObjectOptions{})
@@ -254,8 +272,7 @@ func (n *namespace) readLegacy(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "read legacy")
 	}
-	// Must parse as namespace state: a valid JSON scalar or array would
-	// seed a rollup that every replay and compaction chokes on forever.
+	// Require namespace state: a JSON scalar or array would seed a rollup that replay and compaction choke on forever.
 	if _, err := unmarshalState(data); len(data) == 0 || err != nil {
 		logging.FromContext(ctx).ErrorContext(ctx, "legacy metadata state is corrupt; treating as absent",
 			"namespace", n.name, "key", n.legacyKey(), "size", len(data))
@@ -264,16 +281,15 @@ func (n *namespace) readLegacy(ctx context.Context) ([]byte, error) {
 	return data, nil
 }
 
-// fetchUnseen stamps already-cached entries, then fetches unseen segments
-// above the mark into staging, which stays invisible to the writer until
-// committed at swap time.
-func (n *namespace) fetchUnseen(ctx context.Context, lst *listing) (map[string]*cacheEntry, error) {
+// fetchUnseen stamps already-cached entries, then fetches unseen segments above the mark into staging.
+//
+// Staging stays invisible to the writer until committed at swap time.
+func (n *loopState) fetchUnseen(ctx context.Context, lst *listing) (map[string]*cacheEntry, error) {
 	var unseen []string
 	n.stateMu.Lock()
 	for key, lm := range lst.entries {
 		if e, ok := n.cache[key]; ok {
-			// Stamp adoption supplies a cached entry's canonical position —
-			// including entries at or below the mark, whose eviction needs it.
+			// Adopt the canonical stamp even at or below the mark, since eviction needs the entry's position.
 			if !e.listed {
 				e.listed = true
 				e.lm = lm
@@ -322,9 +338,8 @@ func (n *namespace) fetchSegment(ctx context.Context, key string) ([]metadatadb.
 	return unmarshalSegment(data)
 }
 
-// rebuild evicts, snapshots the replay input, replays it unlocked, then
-// re-applies late writer inserts, commits staging, and swaps the state in.
-func (n *namespace) rebuild(lst *listing, staged map[string]*cacheEntry) {
+// rebuild evicts, snapshots replay input, replays unlocked, re-applies late inserts, commits staging, and swaps state.
+func (n *loopState) rebuild(lst *listing, staged map[string]*cacheEntry) {
 	n.stateMu.Lock()
 	for key, e := range n.cache {
 		if e.listed {
@@ -333,8 +348,7 @@ func (n *namespace) rebuild(lst *listing, staged map[string]*cacheEntry) {
 			}
 			continue
 		}
-		// An unlisted entry absent from a LIST that started after its insert
-		// was necessarily folded: its ops are in the rollup this tick holds.
+		// An unlisted entry absent from a LIST started after its insert was folded: its ops are in this tick's rollup.
 		if _, listed := lst.entries[key]; !listed && e.insertedAt.Before(lst.start) {
 			delete(n.cache, key)
 		}
@@ -347,8 +361,7 @@ func (n *namespace) rebuild(lst *listing, staged map[string]*cacheEntry) {
 	state := n.replay(input)
 
 	n.stateMu.Lock()
-	// Late inserts replay in key order == write order; map iteration order
-	// would reorder same-key ops.
+	// Late inserts replay in key order, which is write order; map iteration order would reorder same-key ops.
 	var late []string
 	for key := range n.cache {
 		if _, ok := input[key]; !ok {
@@ -366,9 +379,10 @@ func (n *namespace) rebuild(lst *listing, staged map[string]*cacheEntry) {
 	n.stateMu.Unlock()
 }
 
-// replay rebuilds state from the rollup plus input entries above the mark in
-// canonical order; unlisted entries always pass the filter and order last.
-func (n *namespace) replay(input map[string]*cacheEntry) map[string]any {
+// replay rebuilds state from the rollup plus input entries above the mark in canonical order.
+//
+// Unlisted entries always pass the filter and order last.
+func (n *loopState) replay(input map[string]*cacheEntry) map[string]any {
 	type replayEntry struct {
 		key string
 		e   *cacheEntry

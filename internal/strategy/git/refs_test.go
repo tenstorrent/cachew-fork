@@ -31,8 +31,7 @@ func TestEnsureRefsHandler(t *testing.T) {
 	tmpDir := t.TempDir()
 	mirrorRoot := filepath.Join(tmpDir, "mirrors")
 
-	// Build a bare upstream repo and a mirror clone of it. The mirror path
-	// must match what cachew derives from /git/local/repo.
+	// The mirror path must match what cachew derives from /git/local/repo.
 	upstreamPath := filepath.Join(tmpDir, "upstream.git")
 	workPath := filepath.Join(tmpDir, "work")
 	for _, args := range [][]string{
@@ -52,6 +51,8 @@ func TestEnsureRefsHandler(t *testing.T) {
 		assert.NoError(t, exec.Command("git", args...).Run())
 	}
 
+	setInfoRefsLsRemote(t, upstreamPath, false)
+
 	mirrorPath := filepath.Join(mirrorRoot, "local", "repo")
 	assert.NoError(t, exec.Command("git", "clone", "--mirror", upstreamPath, mirrorPath).Run())
 
@@ -61,7 +62,7 @@ func TestEnsureRefsHandler(t *testing.T) {
 
 	cm := gitclone.NewManagerProvider(ctx, gitclone.Config{MirrorRoot: mirrorRoot}, nil)
 	s, err := git.New(ctx, git.Config{DisableUpstreamAuthz: true}, newTestScheduler(ctx, t), memCache, mux, cm,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	waitForReady(t, s)
 	assert.NoError(t, exec.Command("git", "-C", mirrorPath, "remote", "set-url", "origin", upstreamPath).Run())

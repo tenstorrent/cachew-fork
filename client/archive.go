@@ -10,14 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/alecthomas/errors"
 )
 
-// Archive writes a tar+zstd stream of the given paths to w. Each entry in
-// includePaths is relative to baseDir and must exist. Exclude patterns use
-// tar's --exclude syntax. threads controls zstd parallelism; 0 uses all CPU
-// cores.
+// Archive writes a tar+zstd stream of includePaths, which must exist and be relative to baseDir, to w.
+//
+// Exclude patterns use tar's --exclude syntax. threads controls zstd parallelism; 0 uses all CPU cores.
 func Archive(ctx context.Context, w io.Writer, baseDir string, includePaths []string, excludePatterns []string, threads int) error {
 	if threads <= 0 {
 		threads = runtime.GOMAXPROCS(0)
@@ -35,6 +35,9 @@ func Archive(ctx context.Context, w io.Writer, baseDir string, includePaths []st
 		return errors.Errorf("not a directory: %s", baseDir)
 	}
 	for _, path := range includePaths {
+		if strings.Contains(path, "\\") || !filepath.IsLocal(path) {
+			return errors.Errorf("include path %q must be relative and stay within base directory", path)
+		}
 		if _, err := os.Stat(filepath.Join(baseDir, path)); err != nil {
 			return errors.Wrapf(err, "failed to stat include path %q", path)
 		}
@@ -50,14 +53,10 @@ func Archive(ctx context.Context, w io.Writer, baseDir string, includePaths []st
 	return runTarZstdPipeline(ctx, tarArgs, threads, w)
 }
 
-// Extract decompresses a zstd+tar stream from r into directory, preserving
-// file permissions, ownership, and symlinks. threads controls zstd
-// parallelism; 0 uses all CPU cores.
+// Extract decompresses a zstd+tar stream from r into directory, preserving permissions, ownership, and symlinks.
 //
-// Existing read-only directories are made owner-writable so tar can replace
-// their contents. tar re-applies archived modes, and a failed extract
-// restores the originals; read-only directories absent from the archive are
-// left owner-writable.
+// threads controls zstd parallelism; 0 uses all CPU cores. r must be trusted: entries are not validated beyond
+// tar's defaults, so cachew must only allow writes from trusted sources.
 func Extract(ctx context.Context, r io.Reader, directory string, threads int) (rerr error) {
 	if threads <= 0 {
 		threads = runtime.GOMAXPROCS(0)
@@ -67,8 +66,7 @@ func Extract(ctx context.Context, r io.Reader, directory string, threads int) (r
 		return errors.Wrap(err, "failed to create target directory")
 	}
 
-	// Relax read-only dirs (e.g. Hermit package trees) so tar can overwrite
-	// their contents, restoring the original modes if anything fails.
+	// Relax read-only dirs (e.g. Hermit package trees) so tar can overwrite them; restored on failure.
 	relaxed, err := makeTreeWritable(directory)
 	defer func() {
 		if rerr != nil {
@@ -127,9 +125,9 @@ type dirMode struct {
 	mode fs.FileMode
 }
 
-// makeTreeWritable adds owner-write to root and every directory beneath it,
-// returning the changed directories with their original modes. tar overwrites
-// a file by unlinking it, which requires a writable parent directory.
+// makeTreeWritable adds owner-write to every directory under root, returning the originals of those it changed.
+//
+// tar overwrites a file by unlinking it, which requires a writable parent directory.
 func makeTreeWritable(root string) ([]dirMode, error) {
 	// Chmod through the root so a directory swapped for a symlink mid-walk
 	// cannot redirect the mode change outside the tree.
@@ -167,23 +165,23 @@ func makeTreeWritable(root string) ([]dirMode, error) {
 	return changed, errors.Wrap(err, "failed to walk target directory")
 }
 
-// restoreDirModes best-effort restores modes relaxed by makeTreeWritable;
-// failures are ignored so the extraction error stays the one reported.
-func restoreDirModes(dirs []dirMode) {
+// restoreDirModes restores modes relaxed by makeTreeWritable.
+//
+// Failures are ignored so the extraction error stays the one reported.
+func restoreDirModes(dirs []dirMode) { //nolint:privatedoc // explains why
 	for _, d := range dirs {
 		os.Chmod(d.path, d.mode) //nolint:errcheck,gosec
 	}
 }
 
-// runTarZstdPipeline runs tar piped through pzstd, writing compressed output
-// to w. The caller is responsible for closing w after this returns.
+// runTarZstdPipeline runs tar piped through pzstd into w, which the caller must close.
 func runTarZstdPipeline(ctx context.Context, tarArgs []string, threads int, w io.Writer) error {
 	tarCmd := exec.CommandContext(ctx, "tar", tarArgs...)
 	zstdCmd := exec.CommandContext(ctx, "pzstd", "-c", fmt.Sprintf("-p%d", threads)) //nolint:gosec
 
-	// Manual pipe so we can close both ends in the parent after starting
-	// children. Prevents deadlock if zstd exits while tar is still writing:
-	// closing the read end ensures tar receives SIGPIPE instead of blocking.
+	// Manual pipe so the parent can close both ends after starting the children.
+	//
+	// Otherwise tar blocks forever if zstd exits early; with the read end closed, tar gets SIGPIPE.
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return errors.Wrap(err, "failed to create pipe")

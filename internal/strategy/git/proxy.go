@@ -5,6 +5,7 @@ import (
 	"net/http/httputil"
 	"strings"
 
+	"github.com/tenstorrent/internal-cachew/internal/githubapp"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
@@ -67,10 +68,13 @@ func (s *Strategy) directUpstream(req *http.Request) {
 		return
 	}
 	ctx := req.Context()
-	token, err := s.serviceToken(ctx, org)
+	token, installationID, err := s.serviceToken(ctx, org)
 	if err != nil || token == "" {
 		return
 	}
 	req.SetBasicAuth("x-access-token", token)
+	if installationID != "" {
+		*req = *req.WithContext(githubapp.WithInstallationCooldown(ctx, installationID))
+	}
 	logging.FromContext(ctx).DebugContext(ctx, "Injecting GitHub App auth into upstream request", "org", org)
 }

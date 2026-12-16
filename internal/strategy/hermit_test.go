@@ -2,6 +2,7 @@ package strategy_test
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,12 +13,12 @@ import (
 
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/githubapp"
+	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
-// httpTransportMutexHermit ensures hermit tests don't run in parallel
-// since they modify the global http.DefaultTransport
+// httpTransportMutexHermit serialises hermit tests because they modify the global http.DefaultTransport.
 var httpTransportMutexHermit sync.Mutex //nolint:gochecknoglobals
 
 func setupHermitTest(t *testing.T) (*http.ServeMux, context.Context, cache.Cache) {
@@ -29,10 +30,94 @@ func setupHermitTest(t *testing.T) (*http.ServeMux, context.Context, cache.Cache
 	t.Cleanup(func() { memCache.Close() })
 
 	mux := http.NewServeMux()
-	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: "http://localhost:8080"}, nil, memCache, mux)
+	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: "http://localhost:8080"}, nil, memCache, mux, newTestSpools(t))
 	assert.NoError(t, err)
 
 	return mux, ctx, memCache
+}
+
+func TestHermitBackoff(t *testing.T) {
+	calls := 0
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path == "/org/repo/releases/download/v1/file" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("package"))
+	}))
+	defer backend.Close()
+	original := http.DefaultTransport
+	http.DefaultTransport = httputil.NewBackoffTransport( //nolint:reassign
+		&mockTransport{backend: backend, originalTransport: original}, time.Minute, time.Hour, slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { http.DefaultTransport = original }) //nolint:reassign
+	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
+	c, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})
+	assert.NoError(t, err)
+	defer c.Close()
+	mux := http.NewServeMux()
+	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: "https://github.com"},
+		nil, c, mux, newTestSpools(t))
+	assert.NoError(t, err)
+	for _, tt := range []struct {
+		path   string
+		status int
+	}{
+		{"/hermit/github.com/cached", http.StatusOK},
+		{"/hermit/github.com/org/repo/releases/download/v1/file", http.StatusTooManyRequests},
+		{"/hermit/github.com/another", http.StatusTooManyRequests},
+		{"/hermit/example.com/another", http.StatusOK},
+		{"/hermit/github.com/cached", http.StatusOK},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, tt.path, nil))
+		assert.Equal(t, tt.status, w.Code, tt.path)
+		if tt.status == http.StatusTooManyRequests {
+			assert.Equal(t, "60", w.Header().Get("Retry-After"))
+		}
+	}
+	assert.Equal(t, 3, calls)
+}
+
+func TestHermitInternalForwardSkipsCooldown(t *testing.T) {
+	httpTransportMutexHermit.Lock()
+	defer httpTransportMutexHermit.Unlock()
+
+	var paths []string
+	loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/github.com/org/repo/releases/download/v1/limited" {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("release"))
+	}))
+	defer loopback.Close()
+	original := http.DefaultTransport
+	http.DefaultTransport = httputil.NewBackoffTransport( //nolint:reassign
+		&mockTransport{backend: loopback, originalTransport: original}, time.Minute, time.Hour, slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { http.DefaultTransport = original }) //nolint:reassign
+	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
+	c, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})
+	assert.NoError(t, err)
+	defer c.Close()
+	mux := http.NewServeMux()
+	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: "http://127.0.0.1:8080/github.com"},
+		nil, c, mux, newTestSpools(t))
+	assert.NoError(t, err)
+	for _, tt := range []struct {
+		path   string
+		status int
+	}{
+		{"/hermit/github.com/org/repo/releases/download/v1/limited", http.StatusTooManyRequests},
+		{"/hermit/github.com/other/tool/releases/download/v2/file", http.StatusOK},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, tt.path, nil))
+		assert.Equal(t, tt.status, w.Code, tt.path)
+	}
+	assert.Equal(t, []string{"/github.com/org/repo/releases/download/v1/limited", "/github.com/other/tool/releases/download/v2/file"}, paths)
 }
 
 func TestHermitBinaryShortTTL(t *testing.T) {
@@ -60,7 +145,7 @@ func TestHermitBinaryShortTTL(t *testing.T) {
 	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{
 		GitHubBaseURL: "http://localhost:8080",
 		BinaryTTL:     100 * time.Millisecond,
-	}, nil, memCache, mux)
+	}, nil, memCache, mux, newTestSpools(t))
 	assert.NoError(t, err)
 
 	// First request: cache miss
@@ -147,7 +232,7 @@ func TestHermitGitHubRelease(t *testing.T) {
 
 	mux, ctx, memCache := setupHermitTest(t)
 
-	_, err := strategy.NewGitHubReleases(ctx, strategy.GitHubReleasesConfig{}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }) //nolint:nilnil
+	_, err := strategy.NewGitHubReleases(ctx, strategy.GitHubReleasesConfig{}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t)) //nolint:nilnil
 	assert.NoError(t, err)
 
 	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/hermit/github.com/alecthomas/chroma/releases/download/v2.14.0/chroma-2.14.0-linux-amd64.tar.gz", nil)

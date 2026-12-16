@@ -66,8 +66,7 @@ func TestS3BackendSoakReplicas(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, b.Close(context.Background())) })
-		// Aggressive thresholds so compactions, elections, and probes fire
-		// repeatedly during the run.
+		// Aggressive thresholds so compactions, elections, and probes fire repeatedly during the run.
 		b.ageThreshold = 2 * time.Second
 		b.segmentThreshold = 8
 		backends[i] = b
@@ -114,8 +113,7 @@ func TestWireRoundTrip(t *testing.T) {
 	for _, o := range decoded {
 		metadatadb.ApplyOp(got, o)
 	}
-	// Compare via JSON: identical encodings, differing Go types (int64 on
-	// the applied side, json.Number on the decoded side).
+	// Compare via JSON: the encodings match but Go types differ (int64 applied, json.Number decoded).
 	wantJSON, err := json.Marshal(want)
 	assert.NoError(t, err)
 	gotJSON, err := json.Marshal(got)
@@ -182,7 +180,7 @@ func TestCompaction(t *testing.T) {
 	b.jitter = func() time.Duration { return 0 }
 	ctx := t.Context()
 
-	n := b.namespace("compact")
+	n := &loopState{namespace: b.namespace("compact")}
 	for range 3 {
 		assert.NoError(t, b.Apply(ctx, "compact", metadatadb.IntAdd{Key: "n", Delta: 1}))
 	}
@@ -221,7 +219,7 @@ func TestLargeIntSurvivesRollup(t *testing.T) {
 	ctx := t.Context()
 
 	const big = int64(1<<53 + 1) // not representable as float64
-	n := b.namespace("bigint")
+	n := &loopState{namespace: b.namespace("bigint")}
 	assert.NoError(t, b.Apply(ctx, "bigint", metadatadb.IntSet{Key: "n", Value: big}))
 	assert.NoError(t, b.Apply(ctx, "bigint", metadatadb.IntMapSet{Key: "m", MapKey: "k", Value: big}))
 	time.Sleep(1200 * time.Millisecond)
@@ -253,7 +251,7 @@ func TestClockProbe(t *testing.T) {
 	b.jitter = func() time.Duration { return 0 }
 	ctx := t.Context()
 
-	n := b.namespace("probe")
+	n := &loopState{namespace: b.namespace("probe")}
 	for range 2 {
 		assert.NoError(t, b.Apply(ctx, "probe", metadatadb.IntAdd{Key: "n", Delta: 1}))
 	}
@@ -282,7 +280,7 @@ func TestLegacySeed(t *testing.T) {
 
 	legacy := []byte(`{"counter": 42, "labels": {"\"a\"": "alpha"}}`)
 	_, err := client.PutObject(ctx, bucket, ".metadata/legacy.json",
-		bytes.NewReader(legacy), int64(len(legacy)), minio.PutObjectOptions{ContentType: "application/json"})
+		bytes.NewReader(legacy), int64(len(legacy)), minio.PutObjectOptions{ContentType: jsonContentType})
 	assert.NoError(t, err)
 
 	b := newBackend(t, bucket)
@@ -410,8 +408,7 @@ func TestStructKeysSurviveWire(t *testing.T) {
 	b := newBackend(t, bucket)
 	ctx := t.Context()
 
-	// Field order (Z before A) differs from sorted JSON key order, so this
-	// fails if local and replayed key encodings disagree.
+	// Field order (Z before A) differs from sorted JSON key order, catching local/replayed key encoding mismatches.
 	type structKey struct {
 		Z string `json:"z"`
 		A string `json:"a"`
@@ -459,13 +456,12 @@ func TestLeftoverCleanup(t *testing.T) {
 	for range 2 {
 		assert.NoError(t, b.Apply(ctx, "leftover", metadatadb.IntAdd{Key: "n", Delta: 1}))
 	}
-	n := b.namespace("leftover")
+	n := &loopState{namespace: b.namespace("leftover")}
 	lst, err := n.tick(b.ctx)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(lst.entries))
 
-	// Simulate a compactor that committed a rollup covering both segments
-	// and died before its deletes.
+	// Simulate a compactor that committed a rollup covering both segments and died before its deletes.
 	var m mark
 	for key, lm := range lst.entries {
 		if !m.covers(lm, key) {
@@ -475,7 +471,7 @@ func TestLeftoverCleanup(t *testing.T) {
 	body, err := json.Marshal(rollupBody{State: []byte(`{"n": 2}`), Mark: m})
 	assert.NoError(t, err)
 	_, err = client.PutObject(ctx, bucket, ".metadata/leftover/rollup.json",
-		bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "application/json"})
+		bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: jsonContentType})
 	assert.NoError(t, err)
 
 	// A newer write lets the leftovers age past the threshold.
@@ -503,8 +499,7 @@ func TestSeedRace(t *testing.T) {
 	assert.NoError(t, b1.Apply(ctx, "race", metadatadb.IntAdd{Key: "n", Delta: 1}))
 	assert.NoError(t, b2.Apply(ctx, "race", metadatadb.IntAdd{Key: "n", Delta: 1}))
 
-	// Both first ticks race the If-None-Match:* seed; the loser must adopt
-	// the winner and still complete its tick.
+	// Both first ticks race the If-None-Match:* seed; the loser must adopt the winner and still complete its tick.
 	wg := sync.WaitGroup{}
 	for _, b := range []*Backend{b1, b2} {
 		wg.Go(func() { assert.NoError(t, b.Flush(ctx, "race")) })
@@ -516,4 +511,38 @@ func TestSeedRace(t *testing.T) {
 		assert.NoError(t, b.Query(ctx, "race", metadatadb.IntGet{Key: "n"}, &v))
 		assert.Equal(t, int64(2), v)
 	}
+}
+
+func TestFlushBatchSharesOneTick(t *testing.T) {
+	bucket := s3clienttest.Start(t)
+	writer := newBackend(t, bucket)
+	reader := newBackend(t, bucket)
+	ctx := t.Context()
+	assert.NoError(t, writer.Apply(ctx, "batch", metadatadb.IntAdd{Key: "n", Delta: 1}))
+
+	n := &namespace{
+		b:       reader,
+		name:    "batch",
+		state:   make(map[string]any),
+		cache:   make(map[string]*cacheEntry),
+		flushCh: make(chan flushReq),
+	}
+	const callers = 5
+	errs := make(chan error, callers)
+	for range callers {
+		go func() { errs <- n.flush(ctx) }()
+	}
+	var reqs []flushReq
+	for len(reqs) < callers {
+		reqs = n.drainFlushes(reqs)
+	}
+
+	(&loopState{namespace: n}).flushTick(reqs)
+
+	for range callers {
+		assert.NoError(t, <-errs)
+	}
+	var v int64
+	assert.NoError(t, metadatadb.QueryStateInto(n.state, metadatadb.IntGet{Key: "n"}, &v))
+	assert.Equal(t, int64(1), v)
 }

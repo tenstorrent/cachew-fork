@@ -3,6 +3,7 @@ package strategy_test
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,15 +12,19 @@ import (
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/githubapp"
+	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/metrics"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
-// httpTransportMutex ensures GitHub release tests don't run in parallel
-// since they modify the global http.DefaultTransport
+// httpTransportMutex serialises GitHub release tests because they modify the global http.DefaultTransport.
 var httpTransportMutex sync.Mutex //nolint:gochecknoglobals
 
 type mockGitHubServer struct {
@@ -51,6 +56,12 @@ func (m *mockGitHubServer) handleAPIRequest(w http.ResponseWriter, r *http.Reque
 	org := r.PathValue("org")
 	repo := r.PathValue("repo")
 	tag := r.PathValue("tag")
+
+	if tag == "limited" {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
 
 	if strings.Contains(r.URL.Path, "missing.tar.gz") {
 		releaseInfo := map[string]any{
@@ -114,11 +125,11 @@ func setupTest(t *testing.T, config strategy.GitHubReleasesConfig) (*mockGitHubS
 	t.Cleanup(mock.close)
 
 	originalTransport := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = originalTransport }) //nolint:reassign // Required for testing
-	http.DefaultTransport = &testTransport{                         //nolint:reassign // Required for testing
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })                                 //nolint:reassign // Required for testing
+	http.DefaultTransport = httputil.NewBackoffTransport(metrics.NewOriginTransport(&testTransport{ //nolint:reassign // Required for testing
 		backend:           mock.server,
 		originalTransport: originalTransport,
-	}
+	}), time.Minute, time.Hour, slog.New(slog.DiscardHandler))
 
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	memCache, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})
@@ -126,7 +137,7 @@ func setupTest(t *testing.T, config strategy.GitHubReleasesConfig) (*mockGitHubS
 	t.Cleanup(func() { memCache.Close() })
 
 	mux := http.NewServeMux()
-	_, err = strategy.NewGitHubReleases(ctx, config, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }) //nolint:nilnil
+	_, err = strategy.NewGitHubReleases(ctx, config, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t)) //nolint:nilnil
 	assert.NoError(t, err)
 
 	return mock, mux, ctx
@@ -194,6 +205,41 @@ func TestGitHubReleasesPrivateRepo(t *testing.T) {
 	assert.Equal(t, 1, mock.downloadCallCount, "second request should be served from cache")
 }
 
+func TestGitHubReleasesMetadataIsNotOriginTraffic(t *testing.T) {
+	previous := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() { otel.SetMeterProvider(previous); assert.NoError(t, provider.Shutdown(context.Background())) })
+	mock, mux, ctx := setupTest(t, strategy.GitHubReleasesConfig{
+		Token:       "test-token",
+		PrivateOrgs: []string{"privateorg"},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/github.com/privateorg/repo/releases/download/v2.0.0/binary.tar.gz", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req.WithContext(ctx))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, 1, mock.apiCallCount)
+
+	var data metricdata.ResourceMetrics
+	assert.NoError(t, reader.Collect(ctx, &data))
+	var origin int64
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "cachew.origin.requests" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			assert.True(t, ok)
+			for _, point := range sum.DataPoints {
+				origin += point.Value
+			}
+		}
+	}
+	assert.Equal(t, int64(1), origin)
+}
+
 func TestGitHubReleasesPrivateRepoAssetNotFound(t *testing.T) {
 	mock, mux, ctx := setupTest(t, strategy.GitHubReleasesConfig{
 		Token:       "test-token",
@@ -226,6 +272,26 @@ func TestGitHubReleasesPrivateRepoAPIError(t *testing.T) {
 	assert.Equal(t, 0, mock.downloadCallCount)
 }
 
+func TestGitHubReleasesRateLimitPausesAPI(t *testing.T) {
+	mock, mux, ctx := setupTest(t, strategy.GitHubReleasesConfig{
+		Token:       "test-token",
+		PrivateOrgs: []string{"privateorg"},
+	})
+	for _, path := range []string{"privateorg/repo/releases/download/limited/binary.tar.gz", "privateorg/repo/releases/download/v1.0.0/binary.tar.gz"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/github.com/"+path, nil))
+		assert.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.Equal(t, "30", w.Header().Get("Retry-After"))
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet,
+		"/github.com/publicorg/repo/releases/download/v1.0.0/binary.tar.gz", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, 1, mock.apiCallCount)
+	assert.Equal(t, 1, mock.publicCallCount)
+}
+
 func TestGitHubReleasesPublicRepoNotFound(t *testing.T) {
 	mock, mux, ctx := setupTest(t, strategy.GitHubReleasesConfig{})
 
@@ -254,7 +320,7 @@ func TestGitHubReleasesNoToken(t *testing.T) {
 	defer memCache.Close()
 
 	mux := http.NewServeMux()
-	gh, err := strategy.NewGitHubReleases(ctx, strategy.GitHubReleasesConfig{}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }) //nolint:nilnil
+	gh, err := strategy.NewGitHubReleases(ctx, strategy.GitHubReleasesConfig{}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t)) //nolint:nilnil
 	assert.NoError(t, err)
 	assert.Equal(t, "github-releases", gh.String())
 }
@@ -268,7 +334,7 @@ func TestGitHubReleasesString(t *testing.T) {
 	mux := http.NewServeMux()
 	gh, err := strategy.NewGitHubReleases(ctx, strategy.GitHubReleasesConfig{
 		Token: "test-token",
-	}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }) //nolint:nilnil
+	}, memCache, mux, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t)) //nolint:nilnil
 	assert.NoError(t, err)
 
 	assert.Equal(t, "github-releases", gh.String())
@@ -285,4 +351,24 @@ func (t *testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	newReq.URL.Host = t.backend.Listener.Addr().String()
 	newReq.RequestURI = ""
 	return t.originalTransport.RoundTrip(newReq)
+}
+
+func TestGitHubReleasesRejectsPathTraversal(t *testing.T) {
+	mock, mux, ctx := setupTest(t, strategy.GitHubReleasesConfig{
+		Token:       "test-token",
+		PrivateOrgs: []string{"privateorg"},
+	})
+
+	for _, target := range []string{
+		"/github.com/privateorg/repo/releases/download/..%2F..%2F..%2Fuser/binary.tar.gz",
+		"/github.com/privateorg/%2E%2E/releases/download/v1.0.0/binary.tar.gz",
+		"/github.com/privateorg/repo/releases/download/v1.0.0/%2E%2E",
+	} {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code, target)
+	}
+	assert.Equal(t, 0, mock.apiCallCount)
+	assert.Equal(t, 0, mock.publicCallCount)
 }

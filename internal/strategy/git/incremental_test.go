@@ -132,7 +132,7 @@ func setupE2EStrategy(ctx context.Context, t *testing.T, mirrorRoot string, cfg 
 	}, nil)
 	prepareIncrementalTestMirrors(ctx, t, cm, mirrorRoot)
 	s, err := git.New(ctx, cfg, newTestScheduler(ctx, t), nil, mux, cm,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	t.Cleanup(func() { waitForReady(t, s) })
 	srv := newLoggingServer(ctx, mux)
@@ -563,7 +563,7 @@ func newTestStrategyForMirror(ctx context.Context, t *testing.T, mirrorRoot stri
 	}, nil)
 	prepareIncrementalTestMirrors(ctx, t, cm, mirrorRoot)
 	s, err := git.New(ctx, cfg, newTestScheduler(ctx, t), nil, mux, cm,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	manager, err := cm()
 	assert.NoError(t, err)
@@ -585,7 +585,7 @@ func newTestStrategyForMirrorWithRefCheck(ctx context.Context, t *testing.T, mir
 	}, nil)
 	prepareIncrementalTestMirrors(ctx, t, cm, mirrorRoot)
 	s, err := git.New(ctx, cfg, newTestScheduler(ctx, t), nil, mux, cm,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	manager, err := cm()
 	assert.NoError(t, err)

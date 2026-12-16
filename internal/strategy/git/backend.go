@@ -20,11 +20,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// bufferedResponseWriter buffers the response up to a threshold before writing
-// to the underlying writer. Once the threshold is exceeded, the buffer is flushed
-// and subsequent writes go directly through. If the threshold is never exceeded,
-// the caller must call commit() explicitly, or the response is discarded (allowing
-// a clean fallback to a different handler).
+// bufferedResponseWriter buffers a response until it exceeds a threshold, then streams it through.
+//
+// If the threshold is never exceeded, the caller must call commit() or the response is discarded,
+// which allows a clean fallback to a different handler.
 type bufferedResponseWriter struct {
 	w         http.ResponseWriter
 	headers   http.Header
@@ -68,7 +67,6 @@ func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// commit flushes the buffered response to the underlying writer.
 func (b *bufferedResponseWriter) commit() {
 	if b.committed {
 		return
@@ -83,35 +81,32 @@ func (b *bufferedResponseWriter) commit() {
 	_, _ = io.Copy(b.w, &b.buf) //nolint:errcheck
 }
 
-// backendFallback says why a local serve did not produce a usable response, so
-// the caller can decide what to repair before retrying. The zero value means
-// the response was committed to the client and no retry is possible.
+// backendFallback says why a local serve did not produce a usable response, so the caller can repair before retrying.
+//
+// The zero value means the response was committed to the client and no retry is possible.
 type backendFallback int
 
 const (
 	backendServed backendFallback = iota
-	// backendNotOurRef means upload-pack rejected the wants because the mirror
-	// lacks the object, typically a force-push orphaning an advertised commit.
+	// backendNotOurRef means upload-pack rejected the wants because the mirror lacks the object, typically a force-push
+	// orphaning an advertised commit.
 	backendNotOurRef
-	// backendStaleCommitGraph means the commit-graph indexes commits the object
-	// store no longer has, so the graph has to be rewritten before a retry can
-	// help.
+	// backendStaleCommitGraph means the commit-graph indexes commits the object store no longer has, so the graph has
+	// to be rewritten before a retry can help.
 	backendStaleCommitGraph
 )
 
-// staleCommitGraphRepairTimeout bounds every graph rewrite a serve failure
-// triggers, inline or background. The rewrite is a local pass over existing
-// packs, far cheaper than a clone, but the inline one holds a client.
+// staleCommitGraphRepairTimeout bounds every graph rewrite a serve failure triggers, inline or background.
+//
+// The rewrite is a local pass over existing packs, far cheaper than a clone, but the inline one holds a client.
 const staleCommitGraphRepairTimeout = 2 * time.Minute
 
-// serveFromBackend serves the request using git http-backend against the local
-// mirror. It returns backendServed when the response reached the client, or a
-// backendFallback reason when the request should be retried — "not our ref"
-// indicates the local mirror is missing an object the client wants (typically
-// due to a concurrent force-push fetch orphaning a previously-advertised
-// commit), and a stale commit-graph indicates the mirror's commit index
-// disagrees with the objects a prune left behind.
-func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository) backendFallback {
+// serveFromBackend serves the request using git http-backend against the local mirror.
+//
+// It returns backendServed once the response reached the client, or why it should be retried: "not our ref" when the
+// mirror lacks a wanted object, or a stale commit-graph that disagrees with the objects a prune left behind.
+func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository,
+	incremental bool) backendFallback {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
 
@@ -133,17 +128,14 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 	logger.DebugContext(r.Context(), "Serving with git http-backend", "original_path", r.URL.Path,
 		"backend_path", backendPath, "clone_path", repo.Path())
 
-	// No read lock needed: git http-backend (upload-pack) handles concurrent
-	// access safely via git's own file-level locking. Holding a read lock here
-	// blocks fetches for the entire duration of a clone stream (minutes for
-	// large repos), which combined with RWMutex writer-priority semantics
-	// causes all subsequent requests to hang.
+	// No read lock: git http-backend handles concurrent access via git's own file-level locking.
+	//
+	// A read lock would block fetches for the whole clone stream (minutes for large repos), and
+	// RWMutex writer priority would then hang all subsequent requests.
 
-	// Buffer up to 1 MB before committing to the client. "not our ref" errors
-	// are always tiny (<1 KB), so if the response stays small we can detect and
-	// suppress the error before any bytes reach the client, allowing a clean
-	// fallback to upstream. Large successful pack responses exceed the threshold
-	// and are streamed through normally.
+	// Buffer up to 1 MB so a "not our ref" error (always <1 KB) can be suppressed before reaching the client.
+	//
+	// This allows a clean fallback to upstream. Large successful pack responses stream through normally.
 	const fallbackThreshold = 1 << 20 // 1 MB
 	bw := newBufferedResponseWriter(w, fallbackThreshold)
 
@@ -163,6 +155,13 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 			"PATH=" + os.Getenv("PATH"),
 		},
 	}
+	var config []gitConfigPair
+	// Incremental fetches skip bitmaps, whose fill-in for uncovered haves walks a whole tree, seconds on a monorepo.
+	//
+	// Clones send no haves and need bitmaps to avoid walking every object.
+	if incremental {
+		config = append(config, gitConfigPair{key: "pack.useBitmaps", value: "false"})
+	}
 
 	if isUploadPackPost(r, pathValue) {
 		threads, release, err := s.acquirePackThreads(ctx)
@@ -171,14 +170,17 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 			return backendServed
 		}
 		defer release()
-		handler.Env = append(handler.Env, packThreadsEnv(threads)...)
+		// threads is 0 when the budget is disabled, leaving the mirror's own pack.threads in force.
+		if threads > 0 {
+			config = append(config, gitConfigPair{key: "pack.threads", value: strconv.FormatInt(threads, 10)})
+		}
 	}
+	handler.Env = append(handler.Env, gitConfigEnv(config)...)
 
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = backendPath
 
-	// Go's cgi.Handler rejects chunked request bodies with a 400.
-	// Buffer the body so we can set ContentLength and clear TransferEncoding.
+	// Go's cgi.Handler rejects chunked request bodies with a 400, so buffer the body to set ContentLength.
 	if r2.ContentLength < 0 {
 		body, err := io.ReadAll(r2.Body)
 		if err != nil {
@@ -229,19 +231,24 @@ func backendRequestPath(host, pathValue string) string {
 	return "/" + host + "/" + repoPath + gitOperation
 }
 
-// packThreadsEnv overrides pack.threads for the upload-pack http-backend runs
-// and the pack-objects it spawns, through command-line-scoped config that beats
-// the mirror's own setting. threads is 0 when the budget is disabled, leaving
-// the mirror's setting in force.
-func packThreadsEnv(threads int64) []string {
-	if threads <= 0 {
+type gitConfigPair struct {
+	key   string
+	value string
+}
+
+// gitConfigEnv expresses config as command-line-scoped GIT_CONFIG_* variables, which beat the mirror's own settings.
+//
+// Every override must go through one call, because each GIT_CONFIG_COUNT replaces the last.
+func gitConfigEnv(config []gitConfigPair) []string {
+	if len(config) == 0 {
 		return nil
 	}
-	return []string{
-		"GIT_CONFIG_COUNT=1",
-		"GIT_CONFIG_KEY_0=pack.threads",
-		"GIT_CONFIG_VALUE_0=" + strconv.FormatInt(threads, 10),
+	env := []string{"GIT_CONFIG_COUNT=" + strconv.Itoa(len(config))}
+	for i, c := range config {
+		n := strconv.Itoa(i)
+		env = append(env, "GIT_CONFIG_KEY_"+n+"="+c.key, "GIT_CONFIG_VALUE_"+n+"="+c.value)
 	}
+	return env
 }
 
 // repairCommitGraphAsync rewrites the mirror's commit-graph in the background.

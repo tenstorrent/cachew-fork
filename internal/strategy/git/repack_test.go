@@ -41,7 +41,7 @@ func TestRepackInterval(t *testing.T) {
 			}, nil)
 			s, err := git.New(ctx, git.Config{
 				RepackInterval: tt.repackInterval,
-			}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+			}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 			assert.NoError(t, err)
 			assert.True(t, s != nil)
 			waitForReady(t, s)
@@ -70,7 +70,7 @@ func TestRepackScheduledForExistingRepos(t *testing.T) {
 	assert.NoError(t, err, string(output))
 	s, err := git.New(ctx, git.Config{
 		RepackInterval: 24 * time.Hour, DisableUpstreamAuthz: true,
-	}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+	}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	waitForReady(t, s)
 	_, repack := s.PeriodicJobsScheduled(upstreamURL)

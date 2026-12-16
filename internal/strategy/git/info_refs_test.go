@@ -97,7 +97,7 @@ func newInfoRefsFixtureWithConfig(t *testing.T, gitConfig git.Config, cloneConfi
 	assert.NoError(t, err)
 	runInfoRefsGit(t, "-C", mirrorPath, "config", "remote.origin.url", upstreamPath)
 	strategy, err := git.New(ctx, gitConfig, newTestScheduler(ctx, t), nil, mux, manager,
-		func() (*githubapp.TokenManager, error) { return nil, nil }, nil) //nolint:nilnil
+		func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 	waitForReady(t, strategy)
 
