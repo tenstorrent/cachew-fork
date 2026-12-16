@@ -51,10 +51,10 @@ const (
 	// unset, and the base of the background fetch backoff.
 	DefaultFetchInterval = 15 * time.Minute
 
-	// DefaultFetchLowSpeedLimit and DefaultFetchLowSpeedTime apply when the
-	// matching Config fields are unset.
+	// DefaultFetchLowSpeedLimit applies when Config.FetchLowSpeedLimit is unset.
 	DefaultFetchLowSpeedLimit = 150 * 1024
-	DefaultFetchLowSpeedTime  = 60 * time.Second
+	// DefaultFetchLowSpeedTime applies when Config.FetchLowSpeedTime is unset.
+	DefaultFetchLowSpeedTime = 60 * time.Second
 
 	// MaxFetchBackoff caps the backoff between failed background fetches. An
 	// hour is long enough that a permanently broken mirror (deleted upstream,
@@ -1611,17 +1611,16 @@ func (r *Repository) runRefCheck(ctx context.Context) ([]string, error) {
 	// Cache the result under RefCheckInterval so serial requests skip the
 	// ls-remote round trip; a successful fetch clears it so the next check
 	// reopens.
-	behind := behindBranches(localRefs, upstreamRefs)
+	behind := behindRefs(localRefs, upstreamRefs, isBranch)
 	record(true, behind, nil)
 	return behind, nil
 }
 
-// behindBranches returns the refs/heads/* names upstream has at a SHA the
-// mirror does not, including branches the mirror lacks.
-func behindBranches(localRefs, upstreamRefs map[string]string) []string {
+// behindRefs returns the compared refs upstream has at a SHA the mirror does not, including refs the mirror lacks.
+func behindRefs(localRefs, upstreamRefs map[string]string, compared func(ref string) bool) []string {
 	var behind []string
 	for ref, upstreamSHA := range upstreamRefs {
-		if !strings.HasPrefix(ref, "refs/heads/") || strings.HasSuffix(ref, "^{}") {
+		if strings.HasSuffix(ref, "^{}") || !compared(ref) {
 			continue
 		}
 		if localSHA, exists := localRefs[ref]; !exists || localSHA != upstreamSHA {
@@ -1640,15 +1639,7 @@ func (r *Repository) behindUpstream(
 	if err != nil {
 		return false, errors.Wrap(err, "get upstream refs")
 	}
-	for ref, upstreamSHA := range upstreamRefs {
-		if strings.HasSuffix(ref, "^{}") || !compared(ref) {
-			continue
-		}
-		if localSHA, exists := localRefs[ref]; !exists || localSHA != upstreamSHA {
-			return true, nil
-		}
-	}
-	return false, nil
+	return len(behindRefs(localRefs, upstreamRefs, compared)) > 0, nil
 }
 
 // EnsureRefs makes the mirror satisfy the caller's refs and commits.
@@ -1888,10 +1879,9 @@ func (r *Repository) Repack(ctx context.Context) error {
 	logger := logging.FromContext(ctx)
 	logger.InfoContext(ctx, "Geometric repack started", "upstream", r.upstreamURL)
 
-	packDir := filepath.Join(r.path, "objects", "pack")
 	// Temp packs older than the longest git timeout belong to killed processes, not a concurrent fetch.
 	maxAge := max(r.config.CloneTimeout, r.config.FetchTimeout, r.config.RepackTimeout)
-	if err := removeStaleTempPacks(packDir, time.Now().Add(-maxAge)); err != nil {
+	if err := r.removeStaleTempPacks(time.Now().Add(-maxAge)); err != nil {
 		return err
 	}
 
@@ -2033,7 +2023,8 @@ func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 		// The loose prune and packRefs below stay on every tick either way:
 		// they cost the same whichever repack ran, and holding the deletion of
 		// loose objects back to the expiring cadence would buy nothing.
-		if err := r.removeStaleTempPacks(); err != nil {
+		// The fetch exclusion is held and repack shares this queue, so every temp pack is stale.
+		if err := r.removeStaleTempPacks(time.Now()); err != nil {
 			return err
 		}
 		expire := r.cruftExpireDue()
@@ -2041,9 +2032,9 @@ func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 			return err
 		}
 		if expire {
-			r.mu.Lock()
+			r.metaMu.Lock()
 			r.lastCruftExpireAt = time.Now()
-			r.mu.Unlock()
+			r.metaMu.Unlock()
 		}
 
 		if err := r.runGit(pruneCtx, "prune", "--expire="+cutoff); err != nil {
@@ -2072,16 +2063,10 @@ func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 	return reclaimed, nil
 }
 
-// removeStaleTempPacks deletes the temporary files a killed git fetch or repack
-// leaves in objects/pack: index-pack writes tmp_* and repack writes .tmp-*.
-// git prune removes tmp_* only once they are older than its expiry, and never
-// .tmp-*, so a fetch killed at its deadline otherwise leaves up to a whole
-// transfer on disk for that long.
+// removeStaleTempPacks deletes temporary pack files last modified before cutoff.
 //
-// Every one of them is stale when this runs. The caller holds the fetch
-// exclusion, so no fetch is writing a pack, and the repack job runs on the same
-// scheduler queue as the prune, so no repack is either.
-func (r *Repository) removeStaleTempPacks() error {
+// Killed index-pack writes tmp_* and killed repack .tmp-*; git prune never removes .tmp-* and keeps tmp_* until expiry.
+func (r *Repository) removeStaleTempPacks(cutoff time.Time) error {
 	packRoot, err := os.OpenRoot(filepath.Join(r.path, "objects", "pack"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -2097,6 +2082,16 @@ func (r *Repository) removeStaleTempPacks() error {
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasPrefix(name, "tmp_") && !strings.HasPrefix(name, ".tmp-") {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errors.Wrapf(err, "stat %s", name)
+		}
+		if !info.ModTime().Before(cutoff) {
 			continue
 		}
 		if err := packRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -2148,8 +2143,8 @@ func (r *Repository) cruftExpireDue() bool {
 	if r.config.MaxCruftSizeMB <= 0 || r.config.PruneExpireInterval <= 0 {
 		return true
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
 	return time.Since(r.lastCruftExpireAt) >= r.config.PruneExpireInterval
 }
 
@@ -2371,39 +2366,6 @@ func (r *Repository) repackMarkerPath() (string, error) { //nolint:privatedoc //
 		return "", errors.Errorf("mirror %s is outside mirror root %s", r.path, r.config.MirrorRoot)
 	}
 	return filepath.Join(r.config.MirrorRoot, ".repack-pending", rel), nil
-}
-
-// removeStaleTempPacks removes temporary pack files last modified before cutoff.
-//
-// Killed pack-objects/index-pack processes leave tmp_*; a repack killed before installing its pack leaves .tmp-*.
-func removeStaleTempPacks(packDir string, cutoff time.Time) error {
-	entries, err := os.ReadDir(packDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return errors.Wrap(err, "read pack directory")
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || (!strings.HasPrefix(name, "tmp_") && !strings.HasPrefix(name, ".tmp-")) {
-			continue
-		}
-		info, err := entry.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return errors.Wrapf(err, "stat %s", name)
-		}
-		if !info.ModTime().Before(cutoff) {
-			continue
-		}
-		if err := os.Remove(filepath.Join(packDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.Wrapf(err, "remove stale temporary pack %s", name)
-		}
-	}
-	return nil
 }
 
 // HasCommit reports whether ref names an object present in the local mirror; any git error counts as absent.

@@ -15,20 +15,16 @@ import (
 // Config configures log output format, level, field remapping, and request header propagation.
 type Config struct {
 	JSON bool `hcl:"json,optional" help:"Enable JSON logging."`
-	// Decoded as a string rather than slog.Level: alecthomas/hcl v2.6.0 has no
-	// TextUnmarshaler branch in its default-value decode path, so a typed
-	// slog.Level field can never receive its "info" default (and non-string
-	// HCL values panic in the library's JSON-unmarshal fallback). Parsed and
-	// validated ourselves in parseLevel.
+	// A string, not slog.Level, because alecthomas/hcl v2.6.0 can't apply a TextUnmarshaler default.
+	//
+	// A typed field never gets its "info" default, and non-string values panic in hcl's JSON fallback.
+	// parseLevel validates it instead.
 	Level   string            `hcl:"level,optional" help:"Set the logging level." default:"info"`
 	Remap   map[string]string `hcl:"remap,optional" help:"Remap field names from old to new (e.g., msg=message, time=timestamp)."`
 	Headers map[string]string `hcl:"headers,optional" help:"Propagate these inbound request headers to the given log attribute."`
 }
 
-// parseLevel parses s (e.g. "debug", "info", "warn+4") into an slog.Level,
-// reusing slog.Level's own text format rather than hand-rolling one. An empty
-// string, as constructed by a zero-value Config, means "use the default".
-func parseLevel(s string) (slog.Level, error) {
+func parseLevel(s string) (slog.Level, error) { //nolint:privatedoc // "" (zero Config) means default
 	if s == "" {
 		return slog.LevelInfo, nil
 	}

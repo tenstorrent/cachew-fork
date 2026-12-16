@@ -12,18 +12,13 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz/authztest"
 )
 
-// advertisementPattern independently states what upstream must have sent for a
-// probe to grant read access, so the fuzz target checks ProbeRefs against a
-// second statement of the rule rather than against itself.
+// advertisementPattern restates the grant rule independently so the fuzz target doesn't check ProbeRefs against itself.
 var advertisementPattern = regexp.MustCompile(`\A[0-9a-fA-F]{4}# service=git-upload-pack`)
 
-// FuzzProbeRefsForwarding asserts the three properties the authorization
-// decision rests on: the client's credentials reach upstream exactly as
-// supplied, the probe upstream answers is the ref advertisement for the
-// repository being authorized, and read access is granted only for a response
-// that actually is such an advertisement. A 200 from another endpoint, or a 200
-// that is not an advertisement, proves nothing about read access, so either one
-// is as good as a bypass.
+// Credentials must reach the repo's advertisement endpoint verbatim, and only a real advertisement grants read.
+//
+// A 200 from another endpoint, or a 200 that is not an advertisement, proves nothing about read access: either is a
+// bypass.
 func FuzzProbeRefsForwarding(f *testing.F) {
 	seeds := []struct {
 		repoPath      string
@@ -82,8 +77,7 @@ func FuzzProbeRefsForwarding(f *testing.F) {
 	f.Cleanup(server.Close)
 
 	f.Fuzz(func(t *testing.T, repoPath, authorization, responseContentType, responseBody string) {
-		// A Content-Type that cannot be sent at all would fail the request for a
-		// reason that says nothing about the probe.
+		// An unsendable Content-Type would fail the request for a reason unrelated to the probe.
 		if !isSendableHeaderValue(responseContentType) {
 			t.Skip()
 		}
@@ -107,8 +101,7 @@ func FuzzProbeRefsForwarding(f *testing.F) {
 		if result.Status != http.StatusOK || requests != before+1 {
 			t.Fatalf("probe returned status %d after %d upstream requests", result.Status, requests-before)
 		}
-		// Header values are trimmed of optional whitespace by HTTP itself, on
-		// this leg and the forwarded one alike.
+		// HTTP itself trims optional whitespace from header values, on both legs.
 		want := []string{}
 		if trimmed := strings.Trim(authorization, " \t"); authorization != "" {
 			want = append(want, trimmed)
@@ -119,9 +112,7 @@ func FuzzProbeRefsForwarding(f *testing.F) {
 		if !strings.HasSuffix(gotPath, ".git/info/refs") || gotQuery != "service=git-upload-pack" {
 			t.Fatalf("probe landed on %q?%q, not the ref advertisement for %q", gotPath, gotQuery, repoPath)
 		}
-		// Only the security direction is asserted: refusing a response this
-		// pattern would have accepted costs a fetch, granting one it would have
-		// rejected costs the repository.
+		// Only the security direction is asserted: a false refusal costs a fetch, a false grant costs the repository.
 		if result.GrantsRead() && !isAdvertisement(responseContentType, responseBody) {
 			t.Fatalf("probe granted read for content type %q body %q", responseContentType, responseBody)
 		}

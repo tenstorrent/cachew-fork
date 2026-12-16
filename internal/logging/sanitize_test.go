@@ -12,9 +12,7 @@ import (
 	"github.com/lmittmann/tint"
 )
 
-// hostile is what a client can put into a logged value: a URL path decodes
-// percent-escapes before a handler sees them, so "%1b%5b2K" arrives as an
-// erase-line sequence and "%0a" as a newline.
+// hostile is what a client can put into a logged value via a percent-decoded URL path ("%1b%5b2K", "%0a").
 const hostile = "org/repo\x1b[2K\x1b[1AWRN forged line\nsecond\x9bJ\x7f"
 
 func TestControlCharactersCannotReachTheLogSink(t *testing.T) {
@@ -38,16 +36,14 @@ func TestControlCharactersCannotReachTheLogSink(t *testing.T) {
 				"error", errors.New(hostile), "nested", slog.GroupValue(slog.String("ref", hostile)))
 
 			out := buf.String()
-			// tint colours its own output, so the assertion has to name the sequences
-			// only the client could have supplied rather than look for ESC at all.
+			// tint colours its own output, so assert on client-supplied sequences rather than any ESC.
 			assert.False(t, strings.Contains(out, "\x1b[2K"), "erase-line sequence reached the sink: %q", out)
 			assert.False(t, strings.Contains(out, "\x1b[1A"), "cursor-up sequence reached the sink: %q", out)
 			assert.False(t, strings.Contains(out, "\x9b"), "C1 control sequence introducer reached the sink: %q", out)
 			assert.False(t, strings.Contains(out, "\x7f"), "DEL reached the sink: %q", out)
 			assert.Equal(t, 1, strings.Count(out, "\n"), "record spans more than one line: %q", out)
 
-			// Escaping must preserve the text, so an operator still sees what was sent.
-			// The needles omit the backslash because each handler quotes it differently.
+			// Escaping must preserve the text; needles omit the backslash because each handler quotes it differently.
 			assert.True(t, strings.Count(out, "x{1b}[2K") >= 5, "escaped escape missing from %q", out)
 			assert.True(t, strings.Count(out, "x{0a}second") >= 5, "escaped newline missing from %q", out)
 		})
@@ -79,8 +75,7 @@ func TestSanitizeStringLeavesPrintableTextAlone(t *testing.T) {
 	}
 }
 
-// TestSanitizeValuePreservesTypes pins that only values that needed escaping are
-// rewritten, so that structured sinks keep receiving numbers as numbers.
+// TestSanitizeValuePreservesTypes pins that only values needing escaping are rewritten, so numbers stay numbers.
 func TestSanitizeValuePreservesTypes(t *testing.T) {
 	tests := []struct {
 		name string

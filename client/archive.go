@@ -129,8 +129,7 @@ type dirMode struct {
 //
 // tar overwrites a file by unlinking it, which requires a writable parent directory.
 func makeTreeWritable(root string) ([]dirMode, error) {
-	// Chmod through the root so a directory swapped for a symlink mid-walk
-	// cannot redirect the mode change outside the tree.
+	// Chmod through the root so a dir swapped for a symlink mid-walk cannot redirect the mode change outside the tree.
 	tree, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to open %s", root)

@@ -283,6 +283,7 @@ func (q *RootScheduler) SubmitPeriodicJob(queue, id string, interval time.Durati
 	q.submitPeriodic(queue, id, 0, interval, run)
 }
 
+// SubmitPeriodicJobAfter implements Scheduler, delaying the first run by initialDelay.
 func (q *RootScheduler) SubmitPeriodicJobAfter(queue, id string, initialDelay, interval time.Duration, run func(ctx context.Context) error) {
 	q.submitPeriodic(queue, id, initialDelay, interval, run)
 }

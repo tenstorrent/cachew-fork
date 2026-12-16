@@ -17,9 +17,6 @@ import (
 
 const privatePrefix = "/org/private"
 
-// newUpstream serves anonymous ref advertisements for every repository except
-// those under privatePrefix, which need credentials — the shape of decision a
-// real host presents.
 func newUpstream(t *testing.T, credentials string, probes *atomic.Int64) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,11 +64,7 @@ func TestAuthorize(t *testing.T) {
 	}
 }
 
-// TestProbeRefsRequiresAnAdvertisement is the security half of the probe: a
-// status is not a grant. Upstreams that answer an unauthorized advertisement
-// request with 200 and something that is not an advertisement — an SSO login
-// page being the common one — must not be read as read access to a mirror
-// cachew populated with its own credentials.
+// A 200 that is not an advertisement (e.g. an SSO login page) must not grant access to cachew's credentialed mirror.
 func TestProbeRefsRequiresAnAdvertisement(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -123,10 +116,7 @@ func TestProbeRefsRequiresAnAdvertisement(t *testing.T) {
 	}
 }
 
-// TestProbeRefsRedirectPolicy pins that a probe stays on the host whose
-// repository is being authorized. net/http drops Authorization when a redirect
-// changes host, so a followed cross-host redirect would answer a question about
-// anonymous access with the authority of a client-credentialed one.
+// net/http drops Authorization on cross-host redirects, so following one would turn the probe anonymous.
 func TestProbeRefsRedirectPolicy(t *testing.T) {
 	var sawAuth atomic.Value
 	sawAuth.Store("")
@@ -179,8 +169,7 @@ func TestProbeRefsRedirectPolicy(t *testing.T) {
 	}
 }
 
-// TestProbeRefsStopsRedirectLoops pins the redirect cap that supplying a
-// CheckRedirect takes over from net/http.
+// A custom CheckRedirect takes over net/http's redirect cap, so it must be reimposed.
 func TestProbeRefsStopsRedirectLoops(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -205,10 +194,7 @@ func TestUnreachableUpstreamFailsClosed(t *testing.T) {
 	assert.False(t, outcome.Allowed())
 }
 
-// TestVerdictCacheOverflowDoesNotWeakenDecisions is the security half of the
-// bounded cache: evicting a verdict may cost an extra upstream probe, but a
-// repository whose entry is gone must be re-probed and reach the same answer,
-// never fall through as public.
+// An evicted verdict may cost a re-probe but must reach the same answer, never fall through as public.
 func TestVerdictCacheOverflowDoesNotWeakenDecisions(t *testing.T) {
 	const credentials = "Bearer client-token"
 	var probes atomic.Int64
@@ -227,8 +213,7 @@ func TestVerdictCacheOverflowDoesNotWeakenDecisions(t *testing.T) {
 	assert.Equal(t, repoauthz.OutcomeNoCredentials, outcome)
 	assert.Equal(t, cached, probes.Load(), "a fresh verdict was re-probed")
 
-	// Flood the cache with unrelated repositories until the private verdict has
-	// certainly been evicted, then confirm the decision is unchanged.
+	// Flood the cache until the private verdict is certainly evicted, then confirm the decision is unchanged.
 	for i := range 12288 {
 		requiresAuth, err := a.RequiresAuth(ctx, server.URL+"/org/flood"+strconv.Itoa(i))
 		assert.NoError(t, err)

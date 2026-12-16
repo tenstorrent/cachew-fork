@@ -34,9 +34,7 @@ func TestVerdictCacheEnforcesItsLimit(t *testing.T) {
 	}
 }
 
-// TestVerdictCacheEvictsOldestFirst pins which entries an overflowing cache
-// gives up. Probe times are seeded explicitly so "oldest" is unambiguous: a
-// tight insertion loop can read the same clock value many times over.
+// Probe times are seeded explicitly because a tight insertion loop can read the same clock value many times over.
 func TestVerdictCacheEvictsOldestFirst(t *testing.T) {
 	a := NewAuthorizer(nil, time.Hour)
 	now := time.Now()

@@ -49,6 +49,7 @@ const minimumGitLFSVersion = "v3.8.1"
 //nolint:gochecknoglobals // The executable and its version are process-wide.
 var gitLFSVersionCheck = sync.OnceValue(checkGitLFSVersion)
 
+// Register registers the git strategy.
 func Register(r *strategy.Registry, scheduler jobscheduler.Provider, cloneManagerProvider gitclone.ManagerProvider, tokenManagerProvider githubapp.TokenManagerProvider, spools spool.Provider, authz *repoauthz.Authorizer) {
 	strategy.Register(r, "git", "Caches Git repositories, including tarball snapshots.", func(ctx context.Context, config Config, cache cache.Cache, mux strategy.Mux) (*Strategy, error) {
 		registry, err := spools()
@@ -86,9 +87,9 @@ type Config struct {
 	DisableUpstreamAuthz bool `hcl:"disable-upstream-authz,optional" help:"Disable all upstream authorization probing: per-request client authorization and the skip of proactive background refresh for auth-required repos. Unsafe: any client that can reach cachew can then read any mirrored private repo." default:"false"`
 }
 
-// clonedDefaultTransport returns a private copy of http.DefaultTransport's
-// configuration (proxy, dialer and TLS settings included) so the strategy never
-// shares connection pools or TLS state with the process-wide default.
+// clonedDefaultTransport returns a private copy of a plain http.DefaultTransport.
+//
+// A wrapped default, such as cachewd's 429 backoff, is shared as is so git observes the same upstream cooldowns.
 func clonedDefaultTransport() http.RoundTripper {
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		return t.Clone()

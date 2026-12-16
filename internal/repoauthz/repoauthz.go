@@ -1,12 +1,7 @@
-// Package repoauthz authorizes a client against a specific upstream git
-// repository, using only the credentials that client itself supplied.
+// Package repoauthz authorizes a client against an upstream git repository using only that client's own credentials.
 //
-// cachew mirrors repositories with its own service credentials, so anything in
-// a warm mirror or a cached snapshot would otherwise be readable by any client
-// that can reach the endpoint. Every path that can hand out repository content
-// — the git strategy's own routes and the generic object API — shares the
-// primitives here so that all of them reach the same decision by the same
-// means, rather than each re-deriving it.
+// cachew mirrors with its own credentials, so mirrors and snapshots would otherwise be readable by anyone. Every path
+// that hands out repository content (git routes, object API) shares these primitives so they decide identically.
 package repoauthz
 
 import (
@@ -27,50 +22,34 @@ import (
 )
 
 const (
-	// ProbeTimeout bounds a single upstream authorization probe. Probes are on
-	// the request path, so a hung upstream must fail closed quickly rather than
-	// pinning the client.
+	// ProbeTimeout bounds one authorization probe; probes are on the request path, so a hung upstream fails closed.
 	ProbeTimeout = 10 * time.Second
 
-	// DefaultRequiresAuthTTL is how long a per-repo "does upstream require
-	// authentication?" verdict is trusted before being re-probed anonymously.
+	// DefaultRequiresAuthTTL is how long a per-repo "requires authentication?" verdict is trusted before re-probing.
 	//
-	// This is a deliberate trade-off. The verdict only decides whether to run
-	// the (uncached) per-request client authorization check, so a stale verdict
-	// has two failure modes: a repo that just became private keeps being served
-	// without a client check for up to one TTL, and a repo that just became
-	// public keeps paying for client checks for up to one TTL. Fifteen minutes
-	// bounds the former to roughly the window an upstream permission change
-	// takes to propagate through most CI systems anyway, while costing at most
-	// one anonymous ref advertisement per repo per fifteen minutes — orders of
-	// magnitude cheaper than the per-request checks it gates.
+	// Trade-off: a repo that just went private is served without a client check for up to one TTL (about the time a
+	// permission change takes to reach most CI anyway), for at most one anonymous advertisement per repo per TTL.
 	DefaultRequiresAuthTTL = 15 * time.Minute
 
-	// verdictCacheLimit caps the visibility verdict cache. Entries are keyed by
-	// client-reachable upstream URL, which an unauthenticated client chooses, so
-	// the map must be a hard cap rather than a hint: pruning only expired entries
-	// bounds nothing while a client keeps naming fresh repositories.
+	// verdictCacheLimit hard-caps the verdict cache.
+	//
+	// Keys are upstream URLs an unauthenticated client chooses, so pruning only expired entries would bound nothing
+	// while a client keeps naming fresh repositories.
 	verdictCacheLimit = 4096
 
-	// verdictCacheTarget is how far below the limit an eviction pass trims, so a
-	// cache held at capacity evicts in blocks instead of scanning per insertion.
+	// verdictCacheTarget is where eviction trims to, so a full cache evicts in blocks rather than scanning per insert.
 	verdictCacheTarget = verdictCacheLimit * 7 / 8
 
-	// advertisementMediaType is the content type a smart HTTP server must send
-	// for an upload-pack ref advertisement.
+	// advertisementMediaType is the content type of a smart HTTP upload-pack ref advertisement.
 	advertisementMediaType = "application/x-git-upload-pack-advertisement"
 
-	// advertisementServiceHeader is what the pkt-line an advertisement opens
-	// with carries, after its four hexadecimal length digits.
+	// advertisementServiceHeader is the opening pkt-line's payload, after its four hex length digits.
 	advertisementServiceHeader = "# service=git-upload-pack"
 
-	// advertisementPrefixLimit is how much of a 200 response has to be read to
-	// recognise it. Advertisements for large repositories run to megabytes and
-	// nothing past the opening pkt-line identifies the response.
+	// advertisementPrefixLimit is how much of a 200 is read to recognise an advertisement; the rest can be megabytes.
 	advertisementPrefixLimit = 4 + len(advertisementServiceHeader)
 
-	// maxProbeRedirects caps a probe's redirect chain. Supplying CheckRedirect
-	// replaces net/http's own limit, so it has to be reimposed here.
+	// maxProbeRedirects reimposes net/http's redirect limit, which a custom CheckRedirect replaces.
 	maxProbeRedirects = 10
 )
 
@@ -78,38 +57,30 @@ const (
 type Outcome string
 
 const (
-	// OutcomePublic means upstream serves the repository anonymously, so no
-	// client check was needed.
+	// OutcomePublic means upstream serves the repository anonymously, so no client check was needed.
 	OutcomePublic Outcome = "public"
-	// OutcomeAllowed means upstream accepted the client's own credentials for
-	// this repository.
+	// OutcomeAllowed means upstream accepted the client's own credentials for this repository.
 	OutcomeAllowed Outcome = "allowed"
-	// OutcomeNoCredentials means the repository requires authentication and the
-	// request carried none.
+	// OutcomeNoCredentials means the repository requires authentication and the request carried none.
 	OutcomeNoCredentials Outcome = "no_credentials"
-	// OutcomeRejected means upstream refused the client's credentials for this
-	// repository.
+	// OutcomeRejected means upstream refused the client's credentials for this repository.
 	OutcomeRejected Outcome = "rejected"
-	// OutcomeProbeError means upstream could not be consulted, so the decision
-	// failed closed.
+	// OutcomeProbeError means upstream could not be consulted, so the decision failed closed.
 	OutcomeProbeError Outcome = "probe_error"
 	// OutcomeInternalError means the repository could not be resolved locally.
 	OutcomeInternalError Outcome = "internal_error"
-	// OutcomeInvalidTarget means the request target itself is malformed: it
-	// does not name the same repository the mirror would resolve it to.
+	// OutcomeInvalidTarget means the target does not name the same repository the mirror would resolve it to.
 	OutcomeInvalidTarget Outcome = "invalid_target"
 )
 
 // Allowed reports whether the outcome permits serving repository content.
 func (o Outcome) Allowed() bool { return o == OutcomePublic || o == OutcomeAllowed }
 
-// Respond writes the denial response for an outcome that does not permit
-// serving. It writes nothing for outcomes that do.
+// Respond writes the denial response for an outcome that does not permit serving, and nothing for one that does.
 func Respond(w http.ResponseWriter, outcome Outcome) {
 	switch outcome {
 	case OutcomeNoCredentials:
-		// Challenge rather than flatly refusing so a real git client retries
-		// with credentials for the cachew endpoint instead of giving up.
+		// Challenge so a real git client retries with credentials for cachew instead of giving up.
 		w.Header().Set("WWW-Authenticate", `Basic realm="cachew"`)
 		http.Error(w, "authentication required", http.StatusUnauthorized)
 
@@ -129,39 +100,23 @@ func Respond(w http.ResponseWriter, outcome Outcome) {
 	}
 }
 
-// A ProbeResult is what a ref advertisement probe learned about the
-// credentials it carried.
+// A ProbeResult is what a ref advertisement probe learned about the credentials it carried.
 type ProbeResult struct {
 	// Status is the status of the final response, carried for logging.
 	Status int
-	// Advertised reports whether that response was an upload-pack ref
-	// advertisement rather than some other 200.
+	// Advertised reports whether that response was an upload-pack ref advertisement rather than some other 200.
 	Advertised bool
 }
 
-// GrantsRead reports whether the probe proves the credentials it carried may
-// read the repository.
+// GrantsRead reports whether the probe proves the credentials it carried may read the repository.
 //
-// The status alone does not prove it. An upstream that answers an unauthorized
-// advertisement request with 200 and an HTML login page — which is what an SSO
-// portal in front of a git server does, and what several git hosts do for a
-// repository the caller may not see — would otherwise be read as a grant, and
-// hand the client a mirror cachew populated with its own credentials. Only a
-// well-formed advertisement shows upstream actually served the repository to
-// these credentials.
-//
-// A refusal is deliberately not classified further: 404 is not distinguished
-// from 403, because upstream hosts hide "no access" from "does not exist" on
-// purpose and re-exposing the difference here would leak private repository
-// names.
+// A 200 alone is not proof: SSO portals and some hosts answer unauthorized requests with a 200 HTML login page, which
+// would hand the client cachew's privately-populated mirror. 404 vs 403 is not distinguished, to avoid leaking names.
 func (p ProbeResult) GrantsRead() bool { return p.Status == http.StatusOK && p.Advertised }
 
-// ProbeRefs issues a smart-HTTP ref advertisement request against upstream and
-// reports what came back. authorization, when non-empty, is sent verbatim as
-// the Authorization header.
+// ProbeRefs requests a smart-HTTP ref advertisement from upstream, sending a non-empty authorization verbatim.
 //
-// A successful advertisement is the narrowest upstream operation that proves
-// read access, and it is idempotent, so it is safe to issue on every request.
+// An advertisement is the narrowest idempotent upstream operation that proves read access, so it is safe per request.
 func ProbeRefs(ctx context.Context, client *http.Client, upstreamURL, authorization string) (ProbeResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
 	defer cancel()
@@ -178,8 +133,7 @@ func ProbeRefs(ctx context.Context, client *http.Client, upstreamURL, authorizat
 		req.Header.Set("Authorization", authorization)
 	}
 
-	// The caller's client is shared between probes and, for the git strategy,
-	// with the proxy, so the redirect policy goes on a copy of it.
+	// The caller's client is shared with other probes and the git proxy, so the redirect policy goes on a copy.
 	probeClient := *client
 	probeClient.CheckRedirect = stopAtForeignHost
 	resp, err := probeClient.Do(req)
@@ -190,22 +144,15 @@ func ProbeRefs(ctx context.Context, client *http.Client, upstreamURL, authorizat
 	if resp.StatusCode == http.StatusOK {
 		result.Advertised = isAdvertisement(resp)
 	}
-	// Only the opening pkt-line is read, and advertisements for large
-	// repositories run to megabytes, so close without draining the rest.
+	// Close without draining: only the opening pkt-line matters and the rest can be megabytes.
 	_ = resp.Body.Close() //nolint:errcheck // nothing actionable on close of an undrained body
 	return result, nil
 }
 
-// stopAtForeignHost keeps a probe on the host whose repository is being
-// authorized.
+// Cross-host redirects are not followed: net/http strips Authorization on them, silently making the probe anonymous.
 //
-// net/http strips Authorization when a redirect changes host, so following one
-// silently turns a credentialed probe into an anonymous one: an advertisement
-// from the redirect target would then say the repository is readable by anyone,
-// not that it is readable by this client. Surfacing the 3xx instead denies,
-// because a redirect is not an advertisement. Same-host redirects — case
-// normalisation, renames, http to https — are followed as before.
-func stopAtForeignHost(req *http.Request, via []*http.Request) error {
+// Returning the 3xx denies, since a redirect is not an advertisement. Same-host redirects are followed.
+func stopAtForeignHost(req *http.Request, via []*http.Request) error { //nolint:privatedoc // security rationale
 	if len(via) >= maxProbeRedirects {
 		return errors.Errorf("stopped after %d redirects", maxProbeRedirects)
 	}
@@ -215,9 +162,6 @@ func stopAtForeignHost(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// isAdvertisement reports whether resp is a smart-HTTP upload-pack ref
-// advertisement, by the two signals a git client itself checks: the media type,
-// and the pkt-line the payload must open with.
 func isAdvertisement(resp *http.Response) bool {
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mediaType != advertisementMediaType {
@@ -239,16 +183,10 @@ func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// advertisementURL derives the upload-pack ref advertisement URL for a
-// repository URL.
+// advertisementURL derives the upload-pack ref advertisement URL for a repository URL.
 //
-// Building this by string concatenation let a "?" or "#" anywhere in the
-// repository URL swallow the endpoint and the service parameter, pointing the
-// probe at something else entirely — the repository's landing page, or the
-// receive-pack advertisement — whose 200 says nothing about read access to the
-// repository being authorized. A query, fragment or userinfo is refused rather
-// than dropped: a caller that supplied one meant something this function cannot
-// honour, and guessing is how the two derivations drift apart again.
+// A query, fragment or userinfo is refused, not dropped: a stray "?" or "#" could retarget the probe (landing page,
+// receive-pack) whose 200 proves nothing, and guessing lets this drift from the mirror's own URL derivation.
 func advertisementURL(upstreamURL string) (string, error) {
 	parsed, err := url.Parse(upstreamURL)
 	if err != nil {
@@ -274,15 +212,13 @@ func advertisementURL(upstreamURL string) (string, error) {
 	return probe.String(), nil
 }
 
-// An Authorizer decides whether a client may read a repository, caching only
-// the anonymous per-repository visibility verdict.
+// An Authorizer decides whether a client may read a repository, caching only the anonymous visibility verdict.
 //
-// The per-request client decision is intentionally never cached: a cache would
-// reopen the same confused-deputy hole for the lifetime of its entries.
+// The per-client decision is never cached: that would reopen the confused-deputy hole for the entries' lifetime.
 type Authorizer struct {
 	client atomic.Pointer[http.Client]
 	ttl    time.Duration
-	probes singleflight.Group
+	probes *singleflight.Group
 
 	mu       sync.Mutex
 	verdicts map[string]verdict
@@ -293,20 +229,19 @@ type verdict struct {
 	probedAt     time.Time
 }
 
-// NewAuthorizer returns an Authorizer probing upstream with client and trusting
-// each repository's visibility verdict for ttl. A nil client uses
-// http.DefaultClient; a zero ttl uses DefaultRequiresAuthTTL.
+// NewAuthorizer returns an Authorizer probing with client and trusting each visibility verdict for ttl.
+//
+// A nil client uses http.DefaultClient; a zero ttl uses DefaultRequiresAuthTTL.
 func NewAuthorizer(client *http.Client, ttl time.Duration) *Authorizer {
 	if ttl == 0 {
 		ttl = DefaultRequiresAuthTTL
 	}
-	a := &Authorizer{ttl: ttl, verdicts: map[string]verdict{}}
+	a := &Authorizer{ttl: ttl, probes: &singleflight.Group{}, verdicts: map[string]verdict{}}
 	a.SetHTTPClient(client)
 	return a
 }
 
-// SetHTTPClient replaces the client used for upstream probes. A nil client
-// restores http.DefaultClient.
+// SetHTTPClient replaces the client used for upstream probes; nil restores http.DefaultClient.
 func (a *Authorizer) SetHTTPClient(client *http.Client) {
 	if client == nil {
 		client = http.DefaultClient
@@ -314,11 +249,9 @@ func (a *Authorizer) SetHTTPClient(client *http.Client) {
 	a.client.Store(client)
 }
 
-// Authorize reports whether authorization, the verbatim Authorization header of
-// the client's request, grants read access to upstreamURL.
+// Authorize reports whether the client's verbatim Authorization header grants read access to upstreamURL.
 //
-// The returned error explains an OutcomeProbeError so callers can log it; the
-// outcome alone is enough to decide.
+// The error only explains an OutcomeProbeError for logging; the outcome alone is enough to decide.
 func (a *Authorizer) Authorize(ctx context.Context, upstreamURL, authorization string) (Outcome, error) {
 	requiresAuth, err := a.RequiresAuth(ctx, upstreamURL)
 	if err != nil {
@@ -340,18 +273,15 @@ func (a *Authorizer) Authorize(ctx context.Context, upstreamURL, authorization s
 	return OutcomeAllowed, nil
 }
 
-// RequiresAuth reports whether upstream refuses to serve the repository
-// anonymously, reusing the cached verdict while it is fresh.
+// RequiresAuth reports whether upstream refuses anonymous access, reusing a fresh cached verdict.
 //
-// The probe is anonymous, so a failure to reach upstream must not be read as
-// "public": callers get an error and fail closed.
+// An unreachable upstream must not read as "public": callers get an error and fail closed.
 func (a *Authorizer) RequiresAuth(ctx context.Context, upstreamURL string) (bool, error) {
 	if requiresAuth, fresh := a.cached(upstreamURL); fresh {
 		return requiresAuth, nil
 	}
 
-	// Detach from the caller's context so one client disconnecting does not
-	// cancel a probe that other in-flight requests are sharing.
+	// Detach so one client disconnecting does not cancel a probe other requests share.
 	probeCtx := context.WithoutCancel(ctx)
 	result, err, _ := a.probes.Do(upstreamURL, func() (any, error) {
 		if requiresAuth, fresh := a.cached(upstreamURL); fresh {
@@ -394,15 +324,8 @@ func (a *Authorizer) store(upstreamURL string, requiresAuth bool) {
 	a.verdicts[upstreamURL] = verdict{requiresAuth: requiresAuth, probedAt: time.Now()}
 }
 
-// evictLocked frees room in a full verdict cache: expired entries first, then
-// the oldest live ones if that was not enough.
-//
-// Evicting a live verdict is safe by construction. The cache only ever answers
-// "is a fresh verdict already known?", and a miss re-probes upstream — an
-// evicted verdict costs one anonymous ref advertisement, never a weaker
-// decision, because RequiresAuth fails closed when the probe cannot be made.
-// Preferring expired entries keeps that cost off repositories in active use.
-func (a *Authorizer) evictLocked() {
+// Evicting a live verdict only costs a re-probe, never a weaker decision, since RequiresAuth fails closed.
+func (a *Authorizer) evictLocked() { //nolint:privatedoc // caller holds a.mu; eviction safety
 	for url, v := range a.verdicts {
 		if time.Since(v.probedAt) >= a.ttl {
 			delete(a.verdicts, url)

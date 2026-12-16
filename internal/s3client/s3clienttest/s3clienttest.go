@@ -16,9 +16,9 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-// dockerProbeTimeout bounds the docker-availability check. It must stay well
-// under a `go test` default timeout, since it runs before any test-specific
-// deadline exists to bound it.
+// dockerProbeTimeout bounds the docker-availability check.
+//
+// It must stay well under the `go test` default timeout, since it runs before any test-specific deadline exists.
 const dockerProbeTimeout = 3 * time.Second
 
 // Connection settings for the shared MinIO test container.
@@ -158,12 +158,7 @@ func startContainer(t *testing.T) {
 	}
 }
 
-// dockerAvailable reports whether the docker daemon can be reached, checked
-// with its own bounded timeout rather than left to minio-go: a client with no
-// server to talk to is a connection failure minio-go treats as retryable, so
-// [isHealthy] backs off and retries for far longer than it takes docker
-// itself to say there is nothing to connect to.
-func dockerAvailable(t *testing.T) bool {
+func dockerAvailable(t *testing.T) bool { //nolint:privatedoc // isHealthy is slow: minio-go retries with backoff
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), dockerProbeTimeout)
 	defer cancel()

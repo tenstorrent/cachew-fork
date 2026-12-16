@@ -37,11 +37,10 @@ func TestParseLevel(t *testing.T) {
 	}
 }
 
-// TestConfigLevelDefaultFromHCL proves that decoding Level as a plain string
-// lets alecthomas/hcl v2.6.0 apply the `default:"info"` tag correctly, which
-// it cannot do for a typed slog.Level field (no TextUnmarshaler branch in its
-// default-decode path). Omitting the "log" block entirely, as
-// hcl.HydratedImplicitBlocks(true) does for cachewd, hits this same path.
+// TestConfigLevelDefaultFromHCL proves a string Level lets alecthomas/hcl v2.6.0 apply `default:"info"`.
+//
+// A typed slog.Level can't receive it. Omitting the "log" block, as HydratedImplicitBlocks does for cachewd,
+// hits this same path.
 func TestConfigLevelDefaultFromHCL(t *testing.T) {
 	var cfg Config
 	assert.NoError(t, hcl.Unmarshal([]byte(``), &cfg))
@@ -54,17 +53,13 @@ func TestConfigLevelDefaultFromHCL(t *testing.T) {
 	assert.Equal(t, slog.LevelInfo, GetLevel())
 }
 
-// TestConfigNonStringLevelDoesNotPanic proves that a non-string "level" value
-// no longer reaches alecthomas/hcl's broken JSON-unmarshal fallback (which
-// nil-pointer panics for a typed slog.Level field) — decoding into a plain
-// string now just yields an ordinary decode error.
+// TestConfigNonStringLevelDoesNotPanic proves a non-string level is a decode error, not a panic in hcl's JSON fallback.
 func TestConfigNonStringLevelDoesNotPanic(t *testing.T) {
 	var cfg Config
 	assert.Error(t, hcl.Unmarshal([]byte(`level = 4`), &cfg))
 }
 
-// TestConfigureInvalidLevel proves that a syntactically valid but unrecognised
-// level string produces a clean error from Configure rather than a panic.
+// TestConfigureInvalidLevel proves an unrecognised level string is a clean error from Configure, not a panic.
 func TestConfigureInvalidLevel(t *testing.T) {
 	var cfg Config
 	assert.NoError(t, hcl.Unmarshal([]byte(`level = "bogus"`), &cfg))
@@ -73,9 +68,7 @@ func TestConfigureInvalidLevel(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestConfigureZeroValueLevel proves a bare Config{} (as used throughout the
-// test suite, bypassing HCL decoding entirely) still yields LevelInfo, matching
-// slog.Level's old zero-value behaviour now that empty means "default".
+// TestConfigureZeroValueLevel proves a bare Config{}, which bypasses HCL decoding, still yields LevelInfo.
 func TestConfigureZeroValueLevel(t *testing.T) {
 	_, ctx, err := Configure(context.Background(), Config{})
 	assert.NoError(t, err)

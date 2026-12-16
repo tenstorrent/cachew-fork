@@ -18,15 +18,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// DefaultPolicy allows all requests from localhost and restricts remote access
-// to non-admin paths.
+// DefaultPolicy allows all requests from localhost and restricts remote access to non-admin paths.
 //
-// "metrics" is in the restricted set because the metrics endpoint labels
-// several series with the org/repo name of every repository cachew has checked
-// or mirrored, so scraping it remotely enumerates private repository names
-// without going through any repository-level authorization. Deployments that
-// scrape from elsewhere must permit it explicitly rather than get it by
-// default.
+// "metrics" is restricted because its series are labelled with every mirrored org/repo, so remote scraping would
+// enumerate private repository names without repository-level authz. Remote scrapers must be permitted explicitly.
 const DefaultPolicy = `package cachew.authz
 
 default allow := false
@@ -45,16 +40,13 @@ type Config struct {
 
 // An Authorizer is a compiled policy that can gate more than one listener.
 //
-// cachewd serves on two listeners — the main mux and the Prometheus metrics
-// port — and both must be gated by the same policy. Compiling once and sharing
-// the result is what makes "the same policy" true by construction rather than
-// by two call sites happening to be passed the same config.
+// cachewd's main mux and Prometheus metrics port must be gated by the same policy; compiling once and sharing the
+// result makes that true by construction rather than by two call sites happening to get the same config.
 type Authorizer struct {
 	prepared rego.PreparedEvalQuery
 }
 
-// New compiles the configured policy. The policy must define a boolean "allow"
-// rule under package cachew.authz.
+// New compiles the configured policy, which must define a boolean "allow" rule under package cachew.authz.
 func New(ctx context.Context, cfg Config) (*Authorizer, error) {
 	policy, err := loadPolicy(cfg)
 	if err != nil {
@@ -73,9 +65,7 @@ func New(ctx context.Context, cfg Config) (*Authorizer, error) {
 	return &Authorizer{prepared: prepared}, nil
 }
 
-// Middleware returns an http.Handler that evaluates the policy before
-// delegating to next. If allow is true the request proceeds; otherwise it is
-// rejected with 403.
+// Middleware returns an http.Handler that rejects requests with 403 unless the policy allows them.
 func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		input := buildInput(r)
@@ -104,9 +94,9 @@ func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// Middleware compiles cfg and returns an http.Handler that evaluates it before
-// delegating to next. Callers gating more than one listener should use New and
-// share the resulting Authorizer.
+// Middleware compiles cfg and returns an http.Handler that enforces it before delegating to next.
+//
+// Callers gating more than one listener should use New and share the resulting Authorizer.
 func Middleware(ctx context.Context, cfg Config, next http.Handler) (http.Handler, error) {
 	authorizer, err := New(ctx, cfg)
 	if err != nil {
