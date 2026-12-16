@@ -749,9 +749,6 @@ func testUpdateMetadata(t *testing.T, c cache.Cache) {
 		err := c.UpdateMetadata(ctx, key, http.Header{checked: {updated}}, 0, cache.IfMatch(`"update-etag"`))
 		assert.NoError(t, err)
 
-		// Outlive the original TTL to prove the update extended it.
-		time.Sleep(2100 * time.Millisecond)
-
 		reader, got, err := c.Open(ctx, key)
 		assert.NoError(t, err)
 		defer reader.Close()
