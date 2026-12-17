@@ -176,8 +176,10 @@ func (f *fakeRegistry) set(fn func(f *fakeRegistry)) {
 	fn(f)
 }
 
+// newOCITestMux disables client authorization, whose probes would otherwise appear in the fake's request log.
 func newOCITestMux(t *testing.T, f *fakeRegistry, config strategy.OCIConfig) *http.ServeMux {
 	t.Helper()
+	config.DisableClientAuthz = true
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	c, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})
 	assert.NoError(t, err)
@@ -384,7 +386,7 @@ func TestOCIManifestKeyScopedByRegistry(t *testing.T) {
 	for _, registry := range []string{"a.example.io", "b.example.io"} {
 		_, err = strategy.NewOCI(ctx, strategy.OCIConfig{
 			Registry: registry, Upstream: f.server.URL, TagTTL: time.Hour,
-			BlobChunkSizeMB: 32, BlobConcurrency: 4,
+			BlobChunkSizeMB: 32, BlobConcurrency: 4, DisableClientAuthz: true,
 		}, c, mux, newTestSpools(t))
 		assert.NoError(t, err)
 	}

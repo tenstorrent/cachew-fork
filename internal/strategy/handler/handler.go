@@ -76,6 +76,7 @@ type Handler struct {
 	ttlFunc       func(*http.Request) time.Duration
 	varyFunc      func(*http.Request) map[string]string
 	verifyFunc    func(*http.Request) Verifier
+	metadataFunc  func(*http.Request) http.Header
 	revalidation  *revalidation
 	parallel      *parallelFetch
 	spools        *spool.Group
@@ -173,6 +174,14 @@ type Verifier interface {
 // The requesting client still receives the bytes. Return nil for requests whose expected content is unknown.
 func (h *Handler) Verify(f func(*http.Request) Verifier) *Handler {
 	h.verifyFunc = f
+	return h
+}
+
+// Metadata records extra headers on each cached entry, for readers of the cache other than this handler.
+//
+// They are never sent to clients.
+func (h *Handler) Metadata(f func(*http.Request) http.Header) *Handler {
+	h.metadataFunc = f
 	return h
 }
 
@@ -310,7 +319,7 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key cache.
 		if cacheEntryExists(err) && !h.fresh(r, key, headers) {
 			return false, nil
 		}
-		if httputil.ServeCacheStat(w, clientHeaders(headers), err) {
+		if httputil.ServeCacheStat(w, h.clientHeaders(r, headers), err) {
 			h.labelCacheHit(ctx)
 			return true, nil
 		}
@@ -323,7 +332,7 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key cache.
 		}
 		return false, nil
 	}
-	if handled, _, serveErr := httputil.ServeCacheHit(w, clientHeaders(headers), cr, err); handled {
+	if handled, _, serveErr := httputil.ServeCacheHit(w, h.clientHeaders(r, headers), cr, err); handled {
 		h.labelCacheHit(ctx)
 		logging.FromContext(ctx).DebugContext(ctx, "Cache hit")
 		return true, errors.WithStack(serveErr)
@@ -345,12 +354,18 @@ func cacheEntryExists(err error) bool {
 		errors.Is(err, cache.ErrRangeNotSatisfiable)
 }
 
-func clientHeaders(headers http.Header) http.Header {
-	if headers.Get(checkedAtHeader) == "" {
+func (h *Handler) clientHeaders(r *http.Request, headers http.Header) http.Header {
+	internal := []string{checkedAtHeader}
+	if h.metadataFunc != nil {
+		internal = slices.AppendSeq(internal, maps.Keys(h.metadataFunc(r)))
+	}
+	if !slices.ContainsFunc(internal, func(name string) bool { return headers.Get(name) != "" }) {
 		return headers
 	}
 	headers = headers.Clone()
-	headers.Del(checkedAtHeader)
+	for _, name := range internal {
+		headers.Del(name)
+	}
 	return headers
 }
 
@@ -493,7 +508,7 @@ func (h *Handler) fill(ctx context.Context, w *spool.Writer, r *http.Request, ke
 		defer func() { metrics.RecordCacheFill(ctx, result) }()
 	}
 	var fw *fillWriter
-	cw, err := h.cache.Create(ctx, key, h.cacheHeaders(resp), h.ttlFunc(r))
+	cw, err := h.cache.Create(ctx, key, h.cacheHeaders(r, resp), h.ttlFunc(r))
 	if err != nil {
 		result = fillCreateError
 		logging.FromContext(ctx).WarnContext(ctx, "Failed to create cache entry", "error", err)
@@ -517,8 +532,11 @@ func (h *Handler) fill(ctx context.Context, w *spool.Writer, r *http.Request, ke
 	return nil
 }
 
-func (h *Handler) cacheHeaders(resp *http.Response) http.Header {
+func (h *Handler) cacheHeaders(r *http.Request, resp *http.Response) http.Header {
 	headers := maps.Clone(resp.Header)
+	if h.metadataFunc != nil {
+		maps.Copy(headers, h.metadataFunc(r))
+	}
 	if h.revalidation != nil {
 		headers.Set(checkedAtHeader, strconv.FormatInt(time.Now().Unix(), 10))
 	}
@@ -656,7 +674,7 @@ func (h *Handler) streamAndCache(w http.ResponseWriter, r *http.Request, key cac
 		defer func() { metrics.RecordCacheFill(r.Context(), result) }()
 	}
 
-	cw, err := h.cache.Create(r.Context(), key, h.cacheHeaders(resp), h.ttlFunc(r))
+	cw, err := h.cache.Create(r.Context(), key, h.cacheHeaders(r, resp), h.ttlFunc(r))
 	if err != nil {
 		result = fillCreateError
 		_, copyErr := io.Copy(w, resp.Body)

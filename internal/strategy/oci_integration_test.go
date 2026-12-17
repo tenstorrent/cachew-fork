@@ -5,7 +5,6 @@ package strategy_test
 import (
 	"bytes"
 	"context"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -47,7 +46,7 @@ func TestOCIIntegration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config := strategy.OCIConfig{TagTTL: time.Nanosecond}
+			config := strategy.OCIConfig{TagTTL: time.Nanosecond, ClientGrantTTL: time.Minute}
 			auth := authn.Anonymous
 			if tt.htpasswd {
 				config.Username, config.Password = registryUsername, registryPassword
@@ -62,18 +61,24 @@ func TestOCIIntegration(t *testing.T) {
 			assert.NoError(t, remote.WriteIndex(parseRef(t, registry+"/test/multi:latest"), multi,
 				remote.WithAuth(auth), remote.WithContext(t.Context())))
 
-			assert.Equal(t, digestOf(t, app), pullImage(t, cachew+"/test/app:latest"))
-			assert.Equal(t, digestOf(t, multi), pullIndex(t, cachew+"/test/multi:latest"))
+			assert.Equal(t, digestOf(t, app), pullImage(t, cachew+"/test/app:latest", auth))
+			assert.Equal(t, digestOf(t, multi), pullIndex(t, cachew+"/test/multi:latest", auth))
 
 			updated := pushRandomImage(t, registry+"/test/app:latest", auth)
 			byDigest := cachew + "/test/app@" + digestOf(t, updated)
-			assert.Equal(t, digestOf(t, updated), pullImage(t, cachew+"/test/app:latest"))
-			assert.Equal(t, digestOf(t, updated), pullImage(t, byDigest))
+			assert.Equal(t, digestOf(t, updated), pullImage(t, cachew+"/test/app:latest", auth))
+			assert.Equal(t, digestOf(t, updated), pullImage(t, byDigest, auth))
 
 			stopRegistry()
-			assert.Equal(t, digestOf(t, updated), pullImage(t, byDigest))
-			assert.Equal(t, digestOf(t, updated), pullImage(t, cachew+"/test/app:latest"))
-			assert.Equal(t, digestOf(t, multi), pullIndex(t, cachew+"/test/multi:latest"))
+			assert.Equal(t, digestOf(t, updated), pullImage(t, byDigest, auth))
+			assert.Equal(t, digestOf(t, updated), pullImage(t, cachew+"/test/app:latest", auth))
+			assert.Equal(t, digestOf(t, multi), pullIndex(t, cachew+"/test/multi:latest", auth))
+
+			if tt.htpasswd {
+				// Cached content of a repository that requires auth still needs the client's own credentials.
+				_, err := remote.Image(parseRef(t, byDigest), remote.WithContext(t.Context()))
+				assert.Error(t, err)
+			}
 		})
 	}
 }
@@ -165,17 +170,17 @@ func pushRandomImage(t *testing.T, ref string, auth authn.Authenticator) v1.Imag
 
 // pullImage fetches and validates the manifest, config and every layer, so
 // each blob is downloaded and checked against its digest.
-func pullImage(t *testing.T, ref string) string {
+func pullImage(t *testing.T, ref string, auth authn.Authenticator) string {
 	t.Helper()
-	img, err := remote.Image(parseRef(t, ref), remote.WithContext(t.Context()))
+	img, err := remote.Image(parseRef(t, ref), remote.WithAuth(auth), remote.WithContext(t.Context()))
 	assert.NoError(t, err)
 	assert.NoError(t, validate.Image(img))
 	return digestOf(t, img)
 }
 
-func pullIndex(t *testing.T, ref string) string {
+func pullIndex(t *testing.T, ref string, auth authn.Authenticator) string {
 	t.Helper()
-	idx, err := remote.Index(parseRef(t, ref), remote.WithContext(t.Context()))
+	idx, err := remote.Index(parseRef(t, ref), remote.WithAuth(auth), remote.WithContext(t.Context()))
 	assert.NoError(t, err)
 	assert.NoError(t, validate.Index(idx))
 	return digestOf(t, idx)

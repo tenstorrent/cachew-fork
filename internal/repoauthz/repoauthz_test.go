@@ -1,6 +1,7 @@
 package repoauthz_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -229,4 +230,53 @@ func TestVerdictCacheOverflowDoesNotWeakenDecisions(t *testing.T) {
 	outcome, err = a.Authorize(ctx, private, credentials)
 	assert.NoError(t, err)
 	assert.Equal(t, repoauthz.OutcomeAllowed, outcome)
+}
+
+func TestProbeAuthorizerCachesGrantsPerCredential(t *testing.T) {
+	tests := []struct {
+		name          string
+		allowTTL      time.Duration
+		requests      []string
+		want          []repoauthz.Outcome
+		wantProbeAuth []string
+	}{
+		{
+			name:          "GrantReused",
+			allowTTL:      time.Minute,
+			requests:      []string{"good", "good"},
+			want:          []repoauthz.Outcome{repoauthz.OutcomeAllowed, repoauthz.OutcomeAllowed},
+			wantProbeAuth: []string{"", "good"},
+		},
+		{
+			name:          "OtherCredentialStillProbed",
+			allowTTL:      time.Minute,
+			requests:      []string{"good", "bad", "bad"},
+			want:          []repoauthz.Outcome{repoauthz.OutcomeAllowed, repoauthz.OutcomeRejected, repoauthz.OutcomeRejected},
+			wantProbeAuth: []string{"", "good", "bad", "bad"},
+		},
+		{
+			name:          "NoCacheByDefault",
+			requests:      []string{"good", "good"},
+			want:          []repoauthz.Outcome{repoauthz.OutcomeAllowed, repoauthz.OutcomeAllowed},
+			wantProbeAuth: []string{"", "good", "good"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var probed []string
+			probe := func(_ context.Context, _ *http.Client, _, authorization string) (bool, error) {
+				probed = append(probed, authorization)
+				return authorization == "good", nil
+			}
+			a := repoauthz.NewProbeAuthorizer(nil, probe, time.Hour, test.allowTTL)
+			var got []repoauthz.Outcome
+			for _, authorization := range test.requests {
+				outcome, err := a.Authorize(t.Context(), "https://registry.example/org/private", authorization)
+				assert.NoError(t, err)
+				got = append(got, outcome)
+			}
+			assert.Equal(t, test.want, got)
+			assert.Equal(t, test.wantProbeAuth, probed)
+		})
+	}
 }

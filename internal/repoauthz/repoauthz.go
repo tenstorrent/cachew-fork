@@ -1,11 +1,13 @@
-// Package repoauthz authorizes a client against an upstream git repository using only that client's own credentials.
+// Package repoauthz authorizes a client against an upstream repository using only that client's own credentials.
 //
-// cachew mirrors with its own credentials, so mirrors and snapshots would otherwise be readable by anyone. Every path
-// that hands out repository content (git routes, object API) shares these primitives so they decide identically.
+// cachew mirrors with its own credentials, so cached content would otherwise be readable by anyone. Every path that
+// hands it out (git routes, OCI registries, object API) shares these primitives so they decide identically.
 package repoauthz
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"maps"
 	"mime"
@@ -212,16 +214,31 @@ func advertisementURL(upstreamURL string) (string, error) {
 	return probe.String(), nil
 }
 
-// An Authorizer decides whether a client may read a repository, caching only the anonymous visibility verdict.
+// A Probe reports whether upstream grants read access to target to a request carrying authorization.
 //
-// The per-client decision is never cached: that would reopen the confused-deputy hole for the entries' lifetime.
+// An empty authorization probes anonymous access. An error means upstream could not be consulted, and fails closed.
+type Probe func(ctx context.Context, client *http.Client, target, authorization string) (bool, error)
+
+// ProbeGitRefs is the Probe for git repositories, proving access with a ref advertisement.
+func ProbeGitRefs(ctx context.Context, client *http.Client, upstreamURL, authorization string) (bool, error) {
+	result, err := ProbeRefs(ctx, client, upstreamURL, authorization)
+	return result.GrantsRead(), err
+}
+
+// An Authorizer decides whether a client may read a repository, caching the anonymous visibility verdict.
+//
+// By default the per-client decision is never cached: a cache keyed on anything but the exact credential would reopen
+// the confused-deputy hole for the entries' lifetime. NewProbeAuthorizer can opt in to caching grants keyed on it.
 type Authorizer struct {
-	client atomic.Pointer[http.Client]
-	ttl    time.Duration
-	probes *singleflight.Group
+	client   atomic.Pointer[http.Client]
+	probe    Probe
+	ttl      time.Duration
+	allowTTL time.Duration
+	probes   *singleflight.Group
 
 	mu       sync.Mutex
 	verdicts map[string]verdict
+	allows   map[string]time.Time
 }
 
 type verdict struct {
@@ -229,14 +246,29 @@ type verdict struct {
 	probedAt     time.Time
 }
 
-// NewAuthorizer returns an Authorizer probing with client and trusting each visibility verdict for ttl.
+// NewAuthorizer returns an Authorizer probing git repositories with client and trusting each visibility verdict for ttl.
 //
 // A nil client uses http.DefaultClient; a zero ttl uses DefaultRequiresAuthTTL.
 func NewAuthorizer(client *http.Client, ttl time.Duration) *Authorizer {
+	return NewProbeAuthorizer(client, ProbeGitRefs, ttl, 0)
+}
+
+// NewProbeAuthorizer returns an Authorizer deciding with probe, also trusting a client's grant for allowTTL.
+//
+// Grants are keyed on a hash of the exact Authorization header and the target, so no client can reuse another's, and a
+// revoked credential keeps working for at most allowTTL. A zero allowTTL never caches grants.
+func NewProbeAuthorizer(client *http.Client, probe Probe, ttl, allowTTL time.Duration) *Authorizer {
 	if ttl == 0 {
 		ttl = DefaultRequiresAuthTTL
 	}
-	a := &Authorizer{ttl: ttl, probes: &singleflight.Group{}, verdicts: map[string]verdict{}}
+	a := &Authorizer{
+		probe:    probe,
+		ttl:      ttl,
+		allowTTL: allowTTL,
+		probes:   &singleflight.Group{},
+		verdicts: map[string]verdict{},
+		allows:   map[string]time.Time{},
+	}
 	a.SetHTTPClient(client)
 	return a
 }
@@ -263,14 +295,44 @@ func (a *Authorizer) Authorize(ctx context.Context, upstreamURL, authorization s
 	if authorization == "" {
 		return OutcomeNoCredentials, nil
 	}
-	result, err := ProbeRefs(ctx, a.client.Load(), upstreamURL, authorization)
+	if a.allowTTL <= 0 {
+		granted, err := a.probe(ctx, a.client.Load(), upstreamURL, authorization)
+		return clientOutcome(granted, err)
+	}
+
+	key := grantKey(upstreamURL, authorization)
+	if a.granted(key) {
+		return OutcomeAllowed, nil
+	}
+	probeCtx := context.WithoutCancel(ctx)
+	result, err, _ := a.probes.Do(key, func() (any, error) {
+		if a.granted(key) {
+			return true, nil
+		}
+		granted, err := a.probe(probeCtx, a.client.Load(), upstreamURL, authorization)
+		if err == nil && granted {
+			a.storeGrant(key)
+		}
+		return granted, err
+	})
+	granted, _ := result.(bool) //nolint:errcheck // a failed assertion reads as not granted
+	return clientOutcome(granted, err)
+}
+
+func clientOutcome(granted bool, err error) (Outcome, error) {
 	if err != nil {
 		return OutcomeProbeError, errors.Wrap(err, "probe client access")
 	}
-	if !result.GrantsRead() {
+	if !granted {
 		return OutcomeRejected, nil
 	}
 	return OutcomeAllowed, nil
+}
+
+// grantKey hashes the credential so the cache never holds it, and separates it from visibility keys, which are URLs.
+func grantKey(target, authorization string) string { //nolint:privatedoc // explains the key's safety
+	sum := sha256.Sum256([]byte(authorization))
+	return "grant\x00" + hex.EncodeToString(sum[:]) + "\x00" + target
 }
 
 // RequiresAuth reports whether upstream refuses anonymous access, reusing a fresh cached verdict.
@@ -287,11 +349,11 @@ func (a *Authorizer) RequiresAuth(ctx context.Context, upstreamURL string) (bool
 		if requiresAuth, fresh := a.cached(upstreamURL); fresh {
 			return requiresAuth, nil
 		}
-		result, err := ProbeRefs(probeCtx, a.client.Load(), upstreamURL, "")
+		granted, err := a.probe(probeCtx, a.client.Load(), upstreamURL, "")
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		requiresAuth := !result.GrantsRead()
+		requiresAuth := !granted
 		a.store(upstreamURL, requiresAuth)
 		return requiresAuth, nil
 	})
@@ -319,26 +381,42 @@ func (a *Authorizer) store(upstreamURL string, requiresAuth bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.verdicts) >= verdictCacheLimit {
-		a.evictLocked()
+		evictOldest(a.verdicts, a.ttl, func(v verdict) time.Time { return v.probedAt })
 	}
 	a.verdicts[upstreamURL] = verdict{requiresAuth: requiresAuth, probedAt: time.Now()}
 }
 
-// Evicting a live verdict only costs a re-probe, never a weaker decision, since RequiresAuth fails closed.
-func (a *Authorizer) evictLocked() { //nolint:privatedoc // caller holds a.mu; eviction safety
-	for url, v := range a.verdicts {
-		if time.Since(v.probedAt) >= a.ttl {
-			delete(a.verdicts, url)
+func (a *Authorizer) granted(key string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	at, ok := a.allows[key]
+	return ok && time.Since(at) < a.allowTTL
+}
+
+func (a *Authorizer) storeGrant(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.allows) >= verdictCacheLimit {
+		evictOldest(a.allows, a.allowTTL, func(at time.Time) time.Time { return at })
+	}
+	a.allows[key] = time.Now()
+}
+
+// Evicting a live entry only costs a re-probe, never a weaker decision, since every probe fails closed.
+func evictOldest[V any](entries map[string]V, ttl time.Duration, at func(V) time.Time) { //nolint:privatedoc // eviction safety
+	for key, v := range entries {
+		if time.Since(at(v)) >= ttl {
+			delete(entries, key)
 		}
 	}
-	if len(a.verdicts) <= verdictCacheTarget {
+	if len(entries) <= verdictCacheTarget {
 		return
 	}
-	urls := slices.Collect(maps.Keys(a.verdicts))
-	slices.SortFunc(urls, func(x, y string) int {
-		return a.verdicts[x].probedAt.Compare(a.verdicts[y].probedAt)
+	keys := slices.Collect(maps.Keys(entries))
+	slices.SortFunc(keys, func(x, y string) int {
+		return at(entries[x]).Compare(at(entries[y]))
 	})
-	for _, url := range urls[:len(urls)-verdictCacheTarget] {
-		delete(a.verdicts, url)
+	for _, key := range keys[:len(keys)-verdictCacheTarget] {
+		delete(entries, key)
 	}
 }

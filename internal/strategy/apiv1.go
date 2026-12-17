@@ -48,6 +48,7 @@ type APIV1 struct {
 	cache      cache.Cache
 	logger     *slog.Logger
 	authz      *repoauthz.Authorizer
+	ociAuthz   *repoauthz.Authorizer
 	strategies *Registry
 }
 
@@ -69,6 +70,7 @@ func NewAPIV1(
 		logger:     logging.FromContext(ctx),
 		cache:      cache,
 		authz:      authz,
+		ociAuthz:   newOCIAuthorizer(time.Minute),
 		strategies: strategies,
 	}
 	var objectAPIAuthzDisabled int64
@@ -340,7 +342,10 @@ func (d *APIV1) getNamespaces(w http.ResponseWriter, r *http.Request) {
 
 // SetAuthzHTTPClient replaces the HTTP client used for the upstream
 // authorization probes that gate reads of the git namespace.
-func (d *APIV1) SetAuthzHTTPClient(client *http.Client) { d.authz.SetHTTPClient(client) }
+func (d *APIV1) SetAuthzHTTPClient(client *http.Client) {
+	d.authz.SetHTTPClient(client)
+	d.ociAuthz.SetHTTPClient(client)
+}
 
 // authorizeObject applies the access control the addressed namespace requires,
 // writing the denial response itself when access is refused.
@@ -364,6 +369,9 @@ func (d *APIV1) authorizeObject(w http.ResponseWriter, r *http.Request, namespac
 	case strings.EqualFold(string(namespace), gomodobject.Namespace):
 		return d.authorizeModuleObject(w, r, namespace, key)
 
+	case strings.EqualFold(string(namespace), ociNamespace):
+		return d.authorizeOCIObject(w, r, namespace, key)
+
 	default:
 		return d.authorizeStrategyObject(w, r, namespace, key)
 	}
@@ -381,7 +389,7 @@ func (d *APIV1) authorizeObject(w http.ResponseWriter, r *http.Request, namespac
 // assertion that none of them ever needs a check.
 //
 //nolint:gochecknoglobals // the list is the API's own configuration, not state
-var uncheckedStrategyNamespaces = []string{"apiv1", "artifactory", "github-releases", "hermit", "host", "oci", "proxy"}
+var uncheckedStrategyNamespaces = []string{"apiv1", "artifactory", "github-releases", "hermit", "host", "proxy"}
 
 // authorizeStrategyObject refuses access to a namespace owned by a strategy
 // this API has no authorization rule for, and allows everything else.
@@ -484,6 +492,55 @@ func (d *APIV1) authorizeModuleObject(w http.ResponseWriter, r *http.Request, na
 	}
 	if !outcome.Allowed() {
 		d.logger.InfoContext(ctx, "Denying module object read", "upstream", upstream, "outcome", string(outcome))
+		d.respondObjectDenial(w, outcome)
+		return false
+	}
+	return true
+}
+
+// authorizeOCIObject gates a read of an oci-namespaced object on the client's access to the repository it was pulled
+// from, as the registry routes do.
+//
+// Writes stay open because the remote tier of a tiered cache populates objects through this API. A metadata-only
+// update may not set the repository: that would relabel a private object as some public repository's without
+// replacing its content.
+func (d *APIV1) authorizeOCIObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+	case http.MethodPatch:
+		if apiObjectHeaders(r.Header).Get(OCITargetHeader) == "" {
+			return true
+		}
+		d.logger.WarnContext(r.Context(), "Refusing metadata update relabelling an OCI object", "key", key)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	default:
+		return true
+	}
+	ctx := r.Context()
+	headers, err := d.cache.Namespace(namespace).Stat(ctx, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "Cache object not found", http.StatusNotFound)
+			return false
+		}
+		d.httpError(w, http.StatusInternalServerError, err, "Failed to stat cache object", "key", key)
+		return false
+	}
+	target := headers.Get(OCITargetHeader)
+	if target == "" {
+		// Objects cached before repositories were recorded may be private, so they fail closed.
+		d.logger.WarnContext(ctx, "Refusing read of OCI object with no repository metadata", "key", key)
+		http.Error(w, "Cache object not found", http.StatusNotFound)
+		return false
+	}
+	outcome, err := d.ociAuthz.Authorize(ctx, target, r.Header.Get("Authorization"))
+	if err != nil {
+		d.logger.WarnContext(ctx, "Upstream authorization probe failed, denying OCI object read",
+			"upstream", target, "error", err)
+	}
+	if !outcome.Allowed() {
+		d.logger.InfoContext(ctx, "Denying OCI object read", "upstream", target, "outcome", string(outcome))
 		d.respondObjectDenial(w, outcome)
 		return false
 	}

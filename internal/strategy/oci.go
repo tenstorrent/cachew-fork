@@ -21,6 +21,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/handler"
 )
@@ -40,15 +41,17 @@ func RegisterOCI(r *Registry, spools spool.Provider) {
 //
 // Registries are separate blocks because each has its own credentials and client-facing hostnames.
 type OCIConfig struct {
-	Registry        string        `hcl:"registry,label" help:"Registry name as clients reference it, e.g. docker.io."`
-	Upstream        string        `hcl:"upstream,optional" help:"API URL, for registries served from a different host than their name (defaults to https://<registry>)."`
-	Hosts           []string      `hcl:"hosts,optional" help:"Hostnames serving this registry at /v2/, for clients that cannot use a path prefix (Docker, Podman)."`
-	Username        string        `hcl:"username,optional" help:"Upstream username, shared by all clients."`
-	Password        string        `hcl:"password,optional" help:"Upstream password or token, shared by all clients."`
-	TagTTL          time.Duration `hcl:"tag-ttl,optional" help:"Maximum tag staleness; longer values mean fewer upstream checks." default:"5m"`
-	BlobChunkSizeMB uint          `hcl:"blob-chunk-size-mb,optional" help:"Size of each parallel range request when filling a blob, in megabytes." default:"32"`
-	BlobConcurrency uint          `hcl:"blob-concurrency,optional" help:"Number of parallel range requests when filling a blob." default:"4"`
-	Rewrites        []OCIRewrite  `hcl:"rewrite,block" help:"Repository name rewrites, for names the upstream does not serve directly."`
+	Registry           string        `hcl:"registry,label" help:"Registry name as clients reference it, e.g. docker.io."`
+	Upstream           string        `hcl:"upstream,optional" help:"API URL, for registries served from a different host than their name (defaults to https://<registry>)."`
+	Hosts              []string      `hcl:"hosts,optional" help:"Hostnames serving this registry at /v2/, for clients that cannot use a path prefix (Docker, Podman)."`
+	Username           string        `hcl:"username,optional" help:"Upstream username, shared by all clients."`
+	Password           string        `hcl:"password,optional" help:"Upstream password or token, shared by all clients."`
+	TagTTL             time.Duration `hcl:"tag-ttl,optional" help:"Maximum tag staleness; longer values mean fewer upstream checks." default:"5m"`
+	BlobChunkSizeMB    uint          `hcl:"blob-chunk-size-mb,optional" help:"Size of each parallel range request when filling a blob, in megabytes." default:"32"`
+	BlobConcurrency    uint          `hcl:"blob-concurrency,optional" help:"Number of parallel range requests when filling a blob." default:"4"`
+	Rewrites           []OCIRewrite  `hcl:"rewrite,block" help:"Repository name rewrites, for names the upstream does not serve directly."`
+	ClientGrantTTL     time.Duration `hcl:"client-grant-ttl,optional" help:"How long upstream's acceptance of a client's credentials for a private repository is trusted before re-checking; 0 checks every request." default:"1m"`
+	DisableClientAuthz bool          `hcl:"disable-client-authz,optional" help:"Serve private repositories to any client, without checking its credentials upstream. Unsafe: anything pulled with the shared credentials becomes readable by anyone reaching cachew." default:"false"`
 }
 
 // OCIRewrite maps a client repository name to the upstream's, e.g. Docker Hub's implicit "library/" namespace.
@@ -69,6 +72,9 @@ type OCI struct {
 	blobs     http.Handler
 	manifests http.Handler
 	logger    *slog.Logger
+
+	authz        *repoauthz.Authorizer
+	disableAuthz bool
 }
 
 var _ Strategy = (*OCI)(nil)
@@ -97,6 +103,9 @@ func NewOCI(ctx context.Context, config OCIConfig, c cache.Cache, mux Mux, spool
 	if config.TagTTL <= 0 {
 		return nil, errors.Errorf("tag-ttl must be positive, got %s", config.TagTTL)
 	}
+	if config.ClientGrantTTL < 0 {
+		return nil, errors.Errorf("client-grant-ttl must not be negative, got %s", config.ClientGrantTTL)
+	}
 	if config.BlobChunkSizeMB == 0 || config.BlobConcurrency == 0 {
 		return nil, errors.New("blob-chunk-size-mb and blob-concurrency must be positive")
 	}
@@ -116,15 +125,24 @@ func NewOCI(ctx context.Context, config OCIConfig, c cache.Cache, mux Mux, spool
 		tagTTL:   config.TagTTL,
 		client:   &http.Client{Transport: transport},
 		logger:   logging.FromContext(ctx),
+
+		authz:        newOCIAuthorizer(config.ClientGrantTTL),
+		disableAuthz: config.DisableClientAuthz,
+	}
+	if o.disableAuthz {
+		o.logger.WarnContext(ctx, "OCI client authorization is disabled, any client reaching cachew can pull private images",
+			"registry", config.Registry)
 	}
 	o.blobs = handler.New(o.client, c, spools).Metrics("oci", upstream.Hostname()).
 		CacheKey(o.blobKey).
 		Transform(o.transform).
+		Metadata(o.metadata).
 		Verify(o.verifier).
 		ParallelFetch(int64(config.BlobChunkSizeMB)<<20, int(config.BlobConcurrency))
 	o.manifests = handler.New(o.client, c, spools).Metrics("oci", upstream.Hostname()).
 		CacheKey(o.manifestKey).
 		Transform(o.transform).
+		Metadata(o.metadata).
 		Vary(o.manifestVary).
 		Verify(o.verifier).
 		Revalidate("Docker-Content-Digest", o.manifestFreshFor)
@@ -164,8 +182,7 @@ func (o *OCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := r.PathValue("rest")
 	if rest == "" {
-		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
-		w.WriteHeader(http.StatusOK)
+		o.ping(w, r)
 		return
 	}
 	req, err := o.parseRequest(rest)
@@ -177,6 +194,11 @@ func (o *OCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	private, ok := o.authorize(w, r, req.repository)
+	if !ok {
+		return
+	}
+	req.private = private
 	r = r.WithContext(context.WithValue(r.Context(), ociRequestKey{}, req))
 	switch req.kind {
 	case ociBlob:
@@ -200,6 +222,20 @@ func (o *OCI) parseRequest(path string) (ociRequest, error) { //nolint:privatedo
 	}
 	req.repository = o.rewrite(req.repository)
 	return req, req.validate()
+}
+
+// ping answers the API version check, challenging clients that sent no credentials.
+//
+// Docker learns how to authenticate only from this response, so without a challenge it never sends the credentials
+// a private pull needs. A client with none carries on anonymously, which public pulls need nothing more than.
+func (o *OCI) ping(w http.ResponseWriter, r *http.Request) {
+	if !o.disableAuthz && r.Header.Get("Authorization") == "" {
+		w.Header().Set("WWW-Authenticate", ociChallenge)
+		writeOCIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+		return
+	}
+	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+	w.WriteHeader(http.StatusOK)
 }
 
 func (o *OCI) rewrite(repository string) string {
@@ -258,8 +294,20 @@ func (o *OCI) upstreamURL(r *http.Request) string {
 	return u.String()
 }
 
-func (o *OCI) blobKey(r *http.Request) string {
-	return o.registry + "/blobs/" + ociRequestFrom(r.Context()).reference
+// blobKey keys private blobs per repository, so a digest named through another repository's path cannot reach them.
+//
+// Public blobs share one key across repositories, so common base layers are stored once.
+func (o *OCI) blobKey(r *http.Request) string { //nolint:privatedoc // security rationale
+	req := ociRequestFrom(r.Context())
+	if req.private {
+		return o.registry + "/" + req.repository + "/blobs/" + req.reference
+	}
+	return o.registry + "/public-blobs/" + req.reference
+}
+
+// metadata records the repository an object came from, so the object API can authorize reads of it.
+func (o *OCI) metadata(r *http.Request) http.Header {
+	return http.Header{OCITargetHeader: {ociTarget(o.upstream, ociRequestFrom(r.Context()).repository)}}
 }
 
 func (o *OCI) manifestKey(r *http.Request) string {
@@ -351,6 +399,7 @@ type ociRequest struct {
 	kind       ociKind
 	reference  string
 	digest     digest.Digest
+	private    bool
 }
 
 type ociRequestKey struct{}

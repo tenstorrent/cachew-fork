@@ -386,7 +386,7 @@ func TestObjectAuthorizationOfStrategyNamespaces(t *testing.T) {
 	}{
 		{name: "NamespaceNoStrategyOwns", namespace: "team-ci", wantStatus: http.StatusOK},
 		{name: "StrategyNamespaceServedUnchecked", namespace: "host", wantStatus: http.StatusOK},
-		{name: "OCINamespaceServedUnchecked", namespace: "oci", wantStatus: http.StatusOK},
+		{name: "OCINamespaceWithoutRepositoryRefused", namespace: "oci", wantStatus: http.StatusNotFound},
 		{name: "StrategyNamespaceWithoutRule", namespace: "stub", wantStatus: http.StatusNotFound},
 		{name: "StrategyNamespaceWithoutRuleDifferentlyCased", namespace: "STUB", wantStatus: http.StatusNotFound},
 	}
