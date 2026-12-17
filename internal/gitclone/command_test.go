@@ -2,7 +2,12 @@ package gitclone //nolint:testpackage // Internal functions need to be tested
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
@@ -55,11 +60,29 @@ func TestGitCommand(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.NotZero(t, cmd)
-	assert.True(t, len(cmd.Args) >= 2)
-	// First arg should be git binary path
 	assert.Equal(t, "git", cmd.Args[0])
-	// Last arg should be "version"
 	assert.Equal(t, "version", cmd.Args[len(cmd.Args)-1])
+	assert.True(t, slices.Contains(cmd.Args, "http.followRedirects=false"))
+}
+
+func TestGitCommandRefusesRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		http.Error(w, "unreachable", http.StatusInternalServerError)
+	}))
+	t.Cleanup(target.Close)
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/other/repo/info/refs?"+r.URL.RawQuery, http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	repo := &Repository{upstreamURL: redirector.URL + "/org/repo"}
+	cmd, err := repo.GitCommand(t.Context(), "ls-remote", repo.upstreamURL)
+	assert.NoError(t, err)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	assert.Error(t, cmd.Run())
+	assert.Equal(t, int32(0), targetHits.Load())
 }
 
 func TestGitCommandWithEmptyURL(t *testing.T) {
@@ -91,26 +114,45 @@ func TestGitCommandWithCredentialProvider(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name          string
-		token         string
-		expectHelper  bool
-		expectedToken string
+		name         string
+		upstreamURL  string
+		token        string
+		expectHelper bool
 	}{
 		{
-			name:          "WithValidToken",
-			token:         "ghp_test123456",
-			expectHelper:  true,
-			expectedToken: "ghp_test123456",
+			name:         "WithValidToken",
+			upstreamURL:  "https://github.com/user/repo",
+			token:        "ghp_test123456",
+			expectHelper: true,
 		},
 		{
-			name:          "WithTokenContainingSingleQuote",
-			token:         "token'with'quotes",
-			expectHelper:  true,
-			expectedToken: "token'with'quotes",
+			name:         "WithTokenContainingSingleQuote",
+			upstreamURL:  "https://github.com/user/repo",
+			token:        "token'with'quotes",
+			expectHelper: true,
+		},
+		{
+			name:         "WithSCPStyleURL",
+			upstreamURL:  "git@github.com:user/repo",
+			token:        "ghp_test123456",
+			expectHelper: true,
 		},
 		{
 			name:         "WithEmptyToken",
+			upstreamURL:  "https://github.com/user/repo",
 			token:        "",
+			expectHelper: false,
+		},
+		{
+			name:         "WithGitHubInPathOfOtherHost",
+			upstreamURL:  "https://evil.example/github.com/repo",
+			token:        "ghp_test123456",
+			expectHelper: false,
+		},
+		{
+			name:         "WithGitHubAsSubdomainOfOtherHost",
+			upstreamURL:  "https://github.com.evil.example/user/repo",
+			token:        "ghp_test123456",
 			expectHelper: false,
 		},
 	}
@@ -118,7 +160,7 @@ func TestGitCommandWithCredentialProvider(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			repo := &Repository{
-				upstreamURL: "https://github.com/user/repo",
+				upstreamURL: tt.upstreamURL,
 				credentialProvider: &mockCredentialProvider{
 					token: tt.token,
 				},
@@ -128,19 +170,10 @@ func TestGitCommandWithCredentialProvider(t *testing.T) {
 			assert.NoError(t, err)
 			assert.NotZero(t, cmd)
 
-			if tt.expectHelper {
-				found := false
-				for i, arg := range cmd.Args {
-					if arg == "-c" && i+1 < len(cmd.Args) {
-						if strings.Contains(cmd.Args[i+1], "credential.helper=") {
-							found = true
-							assert.True(t, strings.Contains(cmd.Args[i+1], "username=x-access-token"))
-							break
-						}
-					}
-				}
-				assert.True(t, found, "expected credential.helper to be configured")
-			}
+			found := slices.ContainsFunc(cmd.Args, func(arg string) bool {
+				return strings.HasPrefix(arg, "credential.helper=") && strings.Contains(arg, "username=x-access-token")
+			})
+			assert.Equal(t, tt.expectHelper, found)
 		})
 	}
 }

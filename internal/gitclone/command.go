@@ -4,6 +4,7 @@ package gitclone
 import (
 	"bufio"
 	"context"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,7 +16,7 @@ import (
 func (r *Repository) GitCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	repoURL := r.upstreamURL
 	var token string
-	if r.credentialProvider != nil && strings.Contains(repoURL, "github.com") {
+	if r.credentialProvider != nil && isGitHubURL(repoURL) {
 		var err error
 		token, err = r.credentialProvider.GetTokenForURL(ctx, repoURL)
 		// If error getting token, fall back to original URL (system credentials)
@@ -30,7 +31,8 @@ func (r *Repository) GitCommand(ctx context.Context, args ...string) (*exec.Cmd,
 	}
 
 	// Cache operations do not need hooks, and enforcing this at execution prevents restored hook files from running.
-	allArgs := []string{"-c", "core.hooksPath=" + os.DevNull}
+	// Authorization is decided about the named upstream, so git must not be redirected to fetch from another.
+	allArgs := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "http.followRedirects=false"}
 	if len(configArgs) > 0 {
 		allArgs = append(allArgs, configArgs...)
 	}
@@ -45,6 +47,14 @@ func (r *Repository) GitCommand(ctx context.Context, args ...string) (*exec.Cmd,
 	allArgs = append(allArgs, args...)
 
 	return exec.CommandContext(ctx, "git", allArgs...), nil
+}
+
+func isGitHubURL(repoURL string) bool {
+	if strings.HasPrefix(repoURL, "git@github.com:") {
+		return true
+	}
+	parsed, err := url.Parse(repoURL)
+	return err == nil && parsed.Hostname() == "github.com"
 }
 
 func getInsteadOfDisableArgsForURL(ctx context.Context, targetURL string) ([]string, error) {
