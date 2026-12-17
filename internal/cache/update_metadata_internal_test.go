@@ -13,13 +13,11 @@ import (
 func TestUpdateMetadataExtendsExpiry(t *testing.T) {
 	const maxTTL = time.Hour
 	backends := []struct {
-		name    string
-		capsTTL bool
-		open    func(t *testing.T) Cache
-		expiry  func(t *testing.T, c Cache, key Key) time.Time
+		name   string
+		open   func(t *testing.T) Cache
+		expiry func(t *testing.T, c Cache, key Key) time.Time
 	}{
 		{
-			// Memory treats MaxTTL as the default only, on Create too, so an explicit longer TTL stands.
 			name: "Memory",
 			open: func(t *testing.T) Cache {
 				_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
@@ -38,8 +36,7 @@ func TestUpdateMetadataExtendsExpiry(t *testing.T) {
 			},
 		},
 		{
-			name:    "Disk",
-			capsTTL: true,
+			name: "Disk",
 			open: func(t *testing.T) Cache {
 				_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 				d, err := NewDisk(ctx, DiskConfig{Root: t.TempDir(), MaxTTL: maxTTL})
@@ -55,9 +52,8 @@ func TestUpdateMetadataExtendsExpiry(t *testing.T) {
 			},
 		},
 		{
-			name:    "S3",
-			capsTTL: true,
-			open:    func(t *testing.T) Cache { return newS3(t) },
+			name: "S3",
+			open: func(t *testing.T) Cache { return newS3(t) },
 			expiry: func(t *testing.T, c Cache, key Key) time.Time {
 				t.Helper()
 				s := c.(*S3) //nolint:forcetypeassert
@@ -68,14 +64,13 @@ func TestUpdateMetadataExtendsExpiry(t *testing.T) {
 		},
 	}
 	ttls := []struct {
-		name       string
-		ttl        time.Duration
-		want       time.Duration
-		wantCapped time.Duration
+		name string
+		ttl  time.Duration
+		want time.Duration
 	}{
-		{name: "ZeroMeansMaxTTL", ttl: 0, want: maxTTL, wantCapped: maxTTL},
-		{name: "Explicit", ttl: 30 * time.Minute, want: 30 * time.Minute, wantCapped: 30 * time.Minute},
-		{name: "AboveMaxTTL", ttl: 2 * maxTTL, want: 2 * maxTTL, wantCapped: maxTTL},
+		{name: "ZeroMeansMaxTTL", ttl: 0, want: maxTTL},
+		{name: "Explicit", ttl: 30 * time.Minute, want: 30 * time.Minute},
+		{name: "CappedAtMaxTTL", ttl: 2 * maxTTL, want: maxTTL},
 	}
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
@@ -95,16 +90,31 @@ func TestUpdateMetadataExtendsExpiry(t *testing.T) {
 					assert.NoError(t, c.UpdateMetadata(ctx, key, http.Header{"X-Checked": {"yes"}}, tt.ttl))
 					after := time.Now()
 
-					want := tt.want
-					if backend.capsTTL {
-						want = tt.wantCapped
-					}
 					// S3 rounds expiry up to the next whole second.
 					got := backend.expiry(t, c, key)
-					assert.False(t, got.Before(before.Add(want)), "expiry %s is earlier than now+%s", got, want)
-					assert.False(t, got.After(after.Add(want+time.Second)), "expiry %s is later than now+%s", got, want)
+					assert.False(t, got.Before(before.Add(tt.want)), "expiry %s is earlier than now+%s", got, tt.want)
+					assert.False(t, got.After(after.Add(tt.want+time.Second)), "expiry %s is later than now+%s", got, tt.want)
 				})
 			}
 		})
 	}
+}
+
+func TestMemoryCreateCapsTTLAtMaxTTL(t *testing.T) {
+	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
+	m, err := NewMemory(ctx, MemoryConfig{MaxTTL: time.Hour})
+	assert.NoError(t, err)
+	defer m.Close()
+
+	key := NewKey("create-caps-ttl")
+	before := time.Now()
+	w, err := m.Create(ctx, key, nil, 2*time.Hour)
+	assert.NoError(t, err)
+	assert.NoError(t, w.Close())
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	got := m.entries[m.namespace][key].expiresAt
+	assert.False(t, got.After(time.Now().Add(time.Hour)), "expiry %s exceeds MaxTTL", got)
+	assert.False(t, got.Before(before.Add(time.Hour)), "expiry %s is short of MaxTTL", got)
 }

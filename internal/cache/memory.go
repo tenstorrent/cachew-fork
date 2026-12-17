@@ -63,6 +63,9 @@ type Memory struct {
 // reclaimed eagerly; they are reported as missing and evicted once space is needed. The implementation is safe for
 // concurrent use within a single Go process, but entries do not survive a restart.
 func NewMemory(ctx context.Context, config MemoryConfig) (*Memory, error) {
+	if config.MaxTTL == 0 {
+		config.MaxTTL = time.Hour
+	}
 	logging.FromContext(ctx).InfoContext(ctx, "Constructing in-memory Cache", "limit-mb", config.LimitMB, "max-ttl", config.MaxTTL)
 	return &Memory{
 		config:      config,
@@ -141,11 +144,9 @@ func (m *Memory) Open(_ context.Context, key Key, opts ...Option) (io.ReadCloser
 	return io.NopCloser(bytes.NewReader(data)), headers, nil
 }
 
-// Create buffers writes in memory and stores the entry on Close; a zero ttl uses MaxTTL.
+// Create buffers writes in memory and stores the entry on Close; ttl is capped at MaxTTL, which zero also means.
 func (m *Memory) Create(ctx context.Context, key Key, headers http.Header, ttl time.Duration, opts ...Option) (Writer, error) {
-	if ttl == 0 {
-		ttl = m.config.MaxTTL
-	}
+	ttl = m.cappedTTL(ttl)
 
 	now := time.Now()
 	// Clone (to avoid concurrent map writes) and drop transport headers.
@@ -173,11 +174,9 @@ func (m *Memory) Create(ctx context.Context, key Key, headers http.Header, ttl t
 	return writer, nil
 }
 
-// UpdateMetadata merges headers and resets the TTL without copying the stored bytes.
+// UpdateMetadata merges headers and resets the TTL, capped at MaxTTL, without copying the stored bytes.
 func (m *Memory) UpdateMetadata(_ context.Context, key Key, headers http.Header, ttl time.Duration, opts ...Option) error {
-	if ttl == 0 {
-		ttl = m.config.MaxTTL
-	}
+	ttl = m.cappedTTL(ttl)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -192,6 +191,13 @@ func (m *Memory) UpdateMetadata(_ context.Context, key Key, headers http.Header,
 	entry.headers = merged
 	entry.expiresAt = time.Now().Add(ttl)
 	return nil
+}
+
+func (m *Memory) cappedTTL(ttl time.Duration) time.Duration {
+	if ttl == 0 || ttl > m.config.MaxTTL {
+		return m.config.MaxTTL
+	}
+	return ttl
 }
 
 // Delete removes an entry, returning os.ErrNotExist if it is absent.
