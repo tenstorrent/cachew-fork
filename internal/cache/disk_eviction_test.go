@@ -88,9 +88,9 @@ func TestDiskEvictionKeepsRecentlyRead(t *testing.T) {
 	unread := cache.NewKey("unread-key")
 	overflow := cache.NewKey("overflow-key")
 
-	// Two ~500KB entries stay under the 1MB limit, so nothing is evicted before
-	// the read below. The spacing exceeds evict-interval, which is also the
-	// window over which a read's LRU bump is throttled.
+	// Two ~500KB entries stay under the 1MB limit, so nothing is evicted before the read below.
+	//
+	// The spacing exceeds evict-interval, which is also the window a read's LRU bump is throttled over.
 	writeDiskEntry(ctx, t, c, read)
 	time.Sleep(60 * time.Millisecond)
 	writeDiskEntry(ctx, t, c, unread)

@@ -18,8 +18,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// throttledWriter trickles a response out in small chunks, standing in for an
-// upstream connection routed over a slow link.
+// throttledWriter trickles a response out in small chunks, standing in for an upstream over a slow link.
 type throttledWriter struct {
 	http.ResponseWriter
 }
@@ -42,10 +41,10 @@ func (w throttledWriter) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-// gitHTTPUpstream serves the bare repositories under root over smart HTTP. The
-// first slowAttempts fetches are throttled; failAll answers every request with
-// a server error instead. It returns the base URL and a counter of fetch
-// attempts, one per info/refs request.
+// gitHTTPUpstream serves the bare repositories under root over smart HTTP.
+//
+// The first slowAttempts fetches are throttled; failAll answers every request with a server error instead.
+// It returns the base URL and a counter of fetch attempts, one per info/refs request.
 func gitHTTPUpstream(t *testing.T, root string, slowAttempts int32, failAll bool) (string, *atomic.Int32) {
 	t.Helper()
 	gitPath, err := exec.LookPath("git")
@@ -105,8 +104,7 @@ func TestFetchRetriesSlowTransfer(t *testing.T) {
 			repo.fetchSem <- struct{}{}
 			assert.NoError(t, repo.Clone(ctx))
 
-			// Large and incompressible, so a throttled transfer takes far longer
-			// than the low-speed window and is aborted mid-pack.
+			// Large and incompressible, so a throttled transfer outlasts the low-speed window and is aborted mid-pack.
 			work := filepath.Join(tmpDir, "push")
 			run := func(args ...string) {
 				out, err := exec.Command("git", args...).CombinedOutput() //nolint:gosec // test-owned temp paths

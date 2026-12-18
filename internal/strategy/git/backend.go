@@ -88,11 +88,9 @@ type backendFallback int
 
 const (
 	backendServed backendFallback = iota
-	// backendNotOurRef means upload-pack rejected the wants because the mirror lacks the object, typically a force-push
-	// orphaning an advertised commit.
+	// backendNotOurRef means upload-pack rejected wants the mirror lacks, typically after a force-push.
 	backendNotOurRef
-	// backendStaleCommitGraph means the commit-graph indexes commits the object store no longer has, so the graph has
-	// to be rewritten before a retry can help.
+	// backendStaleCommitGraph means the commit-graph indexes missing commits and must be rewritten before a retry.
 	backendStaleCommitGraph
 )
 
@@ -181,15 +179,9 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 	r2.URL.Path = backendPath
 
 	// Go's cgi.Handler rejects chunked request bodies with a 400, so buffer the body to set ContentLength.
-	if r2.ContentLength < 0 {
-		body, err := io.ReadAll(r2.Body)
-		if err != nil {
-			httputil.ErrorResponse(w, r, http.StatusInternalServerError, "failed to read request body")
-			return backendServed
-		}
-		r2.Body = io.NopCloser(bytes.NewReader(body))
-		r2.ContentLength = int64(len(body))
-		r2.TransferEncoding = nil
+	if err := setContentLength(r2); err != nil {
+		httputil.ErrorResponse(w, r, http.StatusInternalServerError, "failed to read request body")
+		return backendServed
 	}
 
 	handler.ServeHTTP(bw, r2)
@@ -198,9 +190,7 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 		stderr := stderrBuf.String()
 		logger.ErrorContext(r.Context(), "git http-backend error", "stderr", stderr, "path", backendPath)
 		if isStaleCommitGraphError(stderr) {
-			// An uncommitted response is still retryable, so the caller repairs
-			// inline and re-serves. Once committed the request is lost, but later
-			// requests should not keep paying for the same broken index.
+			// Uncommitted: the caller repairs inline and retries. Committed: repair so later requests don't fail too.
 			if !bw.committed {
 				return backendStaleCommitGraph
 			}
@@ -215,8 +205,6 @@ func (s *Strategy) serveFromBackend(w http.ResponseWriter, r *http.Request, repo
 	return backendServed
 }
 
-// backendRequestPath maps a proxied request path onto the mirror layout under
-// GIT_PROJECT_ROOT, dropping any .git suffix from the repository name.
 func backendRequestPath(host, pathValue string) string {
 	var gitOperation string
 	var repoPathWithSuffix string
@@ -239,7 +227,7 @@ type gitConfigPair struct {
 // gitConfigEnv expresses config as command-line-scoped GIT_CONFIG_* variables, which beat the mirror's own settings.
 //
 // Every override must go through one call, because each GIT_CONFIG_COUNT replaces the last.
-func gitConfigEnv(config []gitConfigPair) []string {
+func gitConfigEnv(config []gitConfigPair) []string { //nolint:privatedoc // explains precedence and the single-call rule
 	if len(config) == 0 {
 		return nil
 	}
@@ -253,13 +241,8 @@ func gitConfigEnv(config []gitConfigPair) []string {
 
 // repairCommitGraphAsync rewrites the mirror's commit-graph in the background.
 //
-// Detached from the request context on purpose: the client that tripped the
-// fault is already being failed, and tying the repair to its connection would
-// abandon the work as soon as it disconnected. The request's logger is carried
-// across so the repair is still attributed to the mirror it belongs to, and
-// RewriteCommitGraph takes the fetch exclusion itself, so it serialises against
-// fetches and snapshots.
-func (s *Strategy) repairCommitGraphAsync(ctx context.Context, repo *gitclone.Repository) {
+// Detached from request cancellation so a disconnecting client doesn't abandon the repair; the logger is kept.
+func (s *Strategy) repairCommitGraphAsync(ctx context.Context, repo *gitclone.Repository) { //nolint:privatedoc // explains the detached context
 	upstream := repo.UpstreamURL()
 	if _, loaded := s.commitGraphRepairs.LoadOrStore(upstream, struct{}{}); loaded {
 		return
@@ -274,11 +257,10 @@ func (s *Strategy) repairCommitGraphAsync(ctx context.Context, repo *gitclone.Re
 	}()
 }
 
-// rewriteCommitGraph rewrites the mirror's commit-graph within
-// staleCommitGraphRepairTimeout and records the repair. The timeout covers the
-// wait for the fetch exclusion too, so a long fetch or prune cannot hold a
-// client indefinitely.
-func (s *Strategy) rewriteCommitGraph(ctx context.Context, repo *gitclone.Repository) error {
+// rewriteCommitGraph rewrites the mirror's commit-graph within staleCommitGraphRepairTimeout.
+//
+// The timeout covers waiting for the fetch exclusion, so a long fetch or prune cannot hold a client.
+func (s *Strategy) rewriteCommitGraph(ctx context.Context, repo *gitclone.Repository) error { //nolint:privatedoc // explains the timeout scope
 	repairCtx, cancel := context.WithTimeout(ctx, staleCommitGraphRepairTimeout)
 	defer cancel()
 	start := time.Now()
@@ -291,17 +273,11 @@ func (s *Strategy) rewriteCommitGraph(ctx context.Context, repo *gitclone.Reposi
 	return errors.Wrap(err, "rewrite commit-graph")
 }
 
-// isStaleCommitGraphError reports whether git's stderr shows a commit-graph
-// naming a commit the object store no longer has.
+// isStaleCommitGraphError reports whether git's stderr shows a commit-graph naming a missing commit.
 //
-// Two wordings matter, because the same broken index fails in two places.
-// Reading the graph directly says "Could not read <oid>" and "unable to parse
-// commit <oid>". Serving a want through upload-pack instead dies one level down,
-// as "git-pack-objects died with error" plus "possible repository corruption on
-// the remote side", because pack-objects cannot resolve a commit the graph
-// claims. The upload-pack pair is matched together and only when it names
-// corruption, so a genuine pack failure is still reported as one.
-func isStaleCommitGraphError(stderr string) bool {
+// Reading the graph and upload-pack's pack-objects fail with different wordings. The upload-pack pair is
+// matched only together, naming corruption, so a genuine pack failure is still reported as one.
+func isStaleCommitGraphError(stderr string) bool { //nolint:privatedoc // explains which git messages matter
 	if strings.Contains(stderr, "unable to parse commit") {
 		return true
 	}
@@ -312,14 +288,24 @@ func isStaleCommitGraphError(stderr string) bool {
 		strings.Contains(stderr, "possible repository corruption on the remote side")
 }
 
-// checkRefsStale checks whether the local mirror's branches matching prefixes
-// (all branches when prefixes is empty) are behind upstream. Returns true if a
-// fetch is needed. The caller decides whether to fetch synchronously or fall
-// back to upstream.
 func (s *Strategy) checkRefsStale(ctx context.Context, repo *gitclone.Repository, prefixes []string) (bool, error) {
 	needsFetch, err := repo.EnsureRefsUpToDate(ctx, prefixes...)
 	if err != nil {
 		return false, errors.Wrap(err, "check refs up to date")
 	}
 	return needsFetch, nil
+}
+
+func setContentLength(r *http.Request) error {
+	if r.ContentLength >= 0 {
+		return nil
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return errors.Wrap(err, "read request body")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	return nil
 }

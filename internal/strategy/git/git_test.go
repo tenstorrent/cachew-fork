@@ -221,9 +221,7 @@ func TestNewWithExistingCloneOnDisk(t *testing.T) {
 	s, err := git.New(ctx, git.Config{}, newTestScheduler(ctx, t), nil, mux, cm, func() (*githubapp.TokenManager, error) { return nil, nil }, newTestSpools(t), nil) //nolint:nilnil
 	assert.NoError(t, err)
 
-	// Warm-up discovers the mirror on a background goroutine and writes the
-	// idle-clock record into the mirror root. Without waiting, that write races
-	// t.TempDir's cleanup.
+	// Warm-up writes the idle-clock record into the mirror root in the background; without waiting it races cleanup.
 	waitForReady(t, s)
 }
 

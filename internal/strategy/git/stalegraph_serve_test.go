@@ -11,10 +11,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
-// TestUploadPackStaleCommitGraphRepairsAndServes covers the incident end to end.
-// The mirror carries a commit-graph indexing a commit a prune deleted, so
-// upload-pack dies reporting repository corruption on the remote side. cachew
-// must repair the index, because no later fetch or repack rebuilds it.
+// TestUploadPackStaleCommitGraphRepairsAndServes covers a commit-graph indexing a pruned commit end to end.
+//
+// cachew must repair the index, because no later fetch or repack rebuilds it.
 func TestUploadPackStaleCommitGraphRepairsAndServes(t *testing.T) {
 	reader := setupMetricsReader(t)
 	fixture := newInfoRefsFixture(t)
@@ -25,15 +24,13 @@ func TestUploadPackStaleCommitGraphRepairsAndServes(t *testing.T) {
 	runInfoRefsGit(t, "-C", fixture.workPath, "push", "origin", "feature")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "config", "remote.origin.url", fixture.upstreamPath)
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "config", "core.commitGraph", "true")
-	// Left on, a fetch rewrites the graph itself and would mask whether the
-	// serve-path repair is doing anything.
+	// Left on, a fetch rewrites the graph itself and would mask whether the serve-path repair works.
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "config", "fetch.writeCommitGraph", "false")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "config", "uploadpack.allowAnySHA1InWant", "true")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "fetch", "--prune", "--prune-tags")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "commit-graph", "write", "--reachable")
 
-	// Upstream deletes the branch; the mirror prunes the object it orphaned while
-	// the graph written above keeps indexing it.
+	// The mirror prunes the orphaned object while the graph written above keeps indexing it.
 	runInfoRefsGit(t, "-C", fixture.workPath, "push", "origin", ":feature")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "fetch", "--prune", "--prune-tags")
 	runInfoRefsGit(t, "-C", fixture.mirrorPath, "reflog", "expire", "--expire=now", "--all")
@@ -42,9 +39,7 @@ func TestUploadPackStaleCommitGraphRepairsAndServes(t *testing.T) {
 	assert.False(t, graphVerifiesIn(t, fixture.mirrorPath),
 		"setup must leave a stale commit-graph, otherwise this test proves nothing")
 
-	// Ask for the pruned commit by OID with the capabilities a real client sends.
-	// Without them upload-pack answers "not our ref" and never walks the graph,
-	// which is what makes this the corruption path rather than a missing object.
+	// Without real client capabilities upload-pack answers "not our ref" and never walks the graph.
 	w := fixture.requestUploadPackWithCaps(t, orphan)
 
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -61,9 +56,8 @@ func TestUploadPackStaleCommitGraphRepairsAndServes(t *testing.T) {
 	assert.Equal(t, int64(1), repairs[0].Value, "a retryable serve failure must rewrite the graph exactly once")
 }
 
-// requestUploadPackWithCaps sends a want carrying the capabilities a real client
-// negotiates, which is what makes upload-pack run pack-objects over the graph.
-func (f *infoRefsFixture) requestUploadPackWithCaps(t *testing.T, want string) *httptest.ResponseRecorder {
+// requestUploadPackWithCaps sends real client capabilities, which make upload-pack run pack-objects over the graph.
+func (f *infoRefsFixture) requestUploadPackWithCaps(t *testing.T, want string) *httptest.ResponseRecorder { //nolint:privatedoc // explains why capabilities matter
 	t.Helper()
 	body := pkt("want "+want+" multi_ack_detailed side-band-64k thin-pack ofs-delta\n") + "0000" + pkt("done\n")
 	req := httptest.NewRequestWithContext(f.ctx, http.MethodPost,
@@ -76,8 +70,6 @@ func (f *infoRefsFixture) requestUploadPackWithCaps(t *testing.T, want string) *
 	return w
 }
 
-// commitOrphanBranch creates a branch whose tip is not reachable from main and
-// returns its commit OID.
 func commitOrphanBranch(t *testing.T, workPath, branch string) string {
 	t.Helper()
 	runInfoRefsGit(t, "-C", workPath, "checkout", "--orphan", branch)

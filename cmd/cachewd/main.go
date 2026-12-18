@@ -57,9 +57,9 @@ type GlobalConfig struct {
 	//
 	// Otherwise the kubelet sends SIGKILL before Shutdown returns.
 	ShutdownTimeout time.Duration `hcl:"shutdown-timeout,optional" default:"150s" help:"Maximum time to wait for in-flight requests to drain on graceful shutdown."`
-	// RequiresAuthTTL is global rather than per-strategy: the git routes, the
-	// object API and the module proxy share one Authorizer, so the verdict they
-	// share can only have one lifetime.
+	// RequiresAuthTTL is global rather than per-strategy.
+	//
+	// The git routes, object API and module proxy share one Authorizer, so their shared verdict has one lifetime.
 	RequiresAuthTTL  time.Duration       `hcl:"requires-auth-ttl,optional" default:"15m" help:"How long the per-repo 'upstream requires authentication' verdict is cached before being re-probed anonymously."`
 	SchedulerConfig  jobscheduler.Config `hcl:"scheduler,block"`
 	LoggingConfig    logging.Config      `hcl:"log,block"`
@@ -154,15 +154,10 @@ func main() {
 		return
 	}
 
-	// Before newMux, because that is what constructs the strategies, and a
-	// strategy may record a measurement as soon as it is built. Synchronous
-	// instruments created against the global provider before a real one is
-	// installed are delegating stubs that DROP writes with no error (see
-	// internal/metrics.NewConstGauge), so anything recorded ahead of this call is
-	// lost. The git strategy's storage sampler does exactly that: it takes its
-	// first sample immediately, which left cachew_storage_bytes and its
-	// capacity/per-repo companions missing until the first storage-scan-interval
-	// tick — 15 minutes of blank storage panels after every restart.
+	// Before newMux, because strategies may record measurements as soon as they are built.
+	//
+	// Instruments created before a real provider is installed silently drop writes (see metrics.NewConstGauge);
+	// the git storage sampler's immediate first sample would be lost, blanking storage panels until the next scan.
 	telemetry := startTelemetry(ctx, logger, globalConfig)
 	// Deferred so the final lifetime totals save runs after in-flight serves drain.
 	defer telemetry.close(ctx, logger)
@@ -172,8 +167,7 @@ func main() {
 	mux, err := newMux(ctx, &shuttingDown, cr, mr, sr, providersConfigHCL, envars, telemetry.totals, cli.Pprof)
 	fatalIfError(ctx, logger, err, "Failed to load config")
 
-	// One compiled policy gates both listeners, so the metrics port cannot end
-	// up on a different (or no) policy from the main mux.
+	// One compiled policy gates both listeners, so the metrics port cannot end up on a different (or no) policy.
 	authorizer, err := opa.New(ctx, globalConfig.OPAConfig)
 	fatalIfError(ctx, logger, err, "Failed to initialise OPA middleware")
 
@@ -216,16 +210,13 @@ func main() {
 	drainScheduler(ctx, logger, schedulerProvider)
 }
 
-// lifetimeTotalsFile is where the byte totals that outlive the process are
-// kept, relative to the state directory.
+// lifetimeTotalsFile holds the byte totals that outlive the process, relative to the state directory.
 const lifetimeTotalsFile = "lifetime-totals.json"
 
-// lifetimeTotalsSaveInterval bounds how much of the lifetime totals a crash
-// can lose.
+// lifetimeTotalsSaveInterval bounds how much of the lifetime totals a crash can lose.
 const lifetimeTotalsSaveInterval = 30 * time.Second
 
-// telemetry is the metrics client and the lifetime totals it publishes, which
-// are saved periodically until close.
+// telemetry is the metrics client and the lifetime totals it publishes, saved periodically until close.
 type telemetry struct {
 	metrics    *metrics.Client
 	totals     *transfer.Totals
@@ -262,8 +253,7 @@ func openTotals(ctx context.Context, logger *slog.Logger, state string) *transfe
 	return totals
 }
 
-// saveTotalsPeriodically saves totals until the returned stop is called, and
-// stop waits for any save in progress.
+// saveTotalsPeriodically saves totals until the returned stop is called; stop waits for any save in progress.
 func saveTotalsPeriodically(ctx context.Context, logger *slog.Logger, totals *transfer.Totals) (stop func()) {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -360,11 +350,10 @@ func newRegistries(
 	*metadatadb.Registry,
 	*strategy.Registry,
 ) {
-	// One Authorizer for every strategy that authorizes repository reads. The
-	// git routes, the module proxy and the object API decide about the same
-	// repositories by the same means, so separate instances would probe upstream,
-	// and cache the resulting visibility verdict, once per entry point rather
-	// than once.
+	// One Authorizer for every strategy that authorizes repository reads.
+	//
+	// Git routes, module proxy and object API judge the same repositories, so separate instances would probe
+	// upstream and cache the visibility verdict once per entry point rather than once.
 	repoAuthorizer := repoauthz.NewAuthorizer(nil, requiresAuthTTL)
 
 	cr := cache.NewRegistry()
@@ -466,7 +455,7 @@ func handlePprof(mux *http.ServeMux) {
 }
 
 // A default hermit forward reaches whatever holds 127.0.0.1:8080, so refuse to start when that is not this server.
-func checkHermitForwardTarget(providers *hcl.AST, vars map[string]string, bind string) error {
+func checkHermitForwardTarget(providers *hcl.AST, vars map[string]string, bind string) error { //nolint:privatedoc // explains the hazard it guards
 	for _, entry := range providers.Entries {
 		block, ok := entry.(*hcl.Block)
 		if !ok || block.Name != "strategy" || len(block.Labels) == 0 || block.Labels[0] != "hermit" {
@@ -490,7 +479,7 @@ func hermitGitHubBaseURL(block *hcl.Block, vars map[string]string) string {
 			continue
 		}
 		baseURL = ""
-		if value, ok := attr.Value.(*hcl.String); ok {
+		if value, isString := attr.Value.(*hcl.String); isString {
 			baseURL = os.Expand(value.Str, func(key string) string { return vars[key] })
 		}
 	}
@@ -521,10 +510,8 @@ func runOPATests(ctx context.Context, logger *slog.Logger, cfg opa.Config) {
 	}
 }
 
-// setupLogging configures logging, exiting via kong if the configured level is
-// invalid. Logging is not yet available at this point, so failures must be
-// reported through kong rather than the logger being constructed.
-func setupLogging(ctx context.Context, kctx *kong.Context, cfg logging.Config) (*slog.Logger, context.Context) {
+// setupLogging reports failures through kong because the logger does not exist yet.
+func setupLogging(ctx context.Context, kctx *kong.Context, cfg logging.Config) (*slog.Logger, context.Context) { //nolint:privatedoc // explains why errors go through kong
 	logger, ctx, err := logging.Configure(ctx, cfg)
 	kctx.FatalIfErrorf(err)
 	return logger, ctx
@@ -554,8 +541,6 @@ func extractPathPrefix(path string) string {
 	return prefix
 }
 
-// startGitHubAppPollers refreshes GitHub App installations and polls the rate limit in the background, when a GitHub
-// App is configured.
 func startGitHubAppPollers(ctx context.Context, provider githubapp.TokenManagerProvider) error {
 	manager, err := provider()
 	if err != nil {

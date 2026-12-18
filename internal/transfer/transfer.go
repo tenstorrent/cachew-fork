@@ -1,5 +1,4 @@
-// Package transfer counts the bytes cachew receives from the upstream servers it
-// caches, so they can be compared with the bytes it serves to clients.
+// Package transfer counts bytes received from upstreams, for comparison with bytes served to clients.
 package transfer
 
 import (
@@ -34,8 +33,7 @@ func RecordReceived(ctx context.Context, source, strategy string, n int64) {
 	if totals := installed.Load(); totals != nil {
 		totals.received.Add(n)
 	}
-	// Resolved per call rather than once, so the counter follows the current
-	// global meter provider. Calls are per response or per fetch, never per Read.
+	// Resolved per call to follow the global meter provider; calls are per response or fetch, never per Read.
 	counter := metrics.NewMetric[metric.Int64Counter](otel.Meter("cachew.upstream"),
 		"cachew.upstream.received_bytes_total", "By",
 		"Bytes received from upstream servers since process start, by source (http, git, lfs) and strategy")
@@ -45,9 +43,7 @@ func RecordReceived(ctx context.Context, source, strategy string, n int64) {
 	))
 }
 
-// NewTransport wraps base so every response body read through it counts as
-// bytes received from upstream by strategy. A nil base means
-// http.DefaultTransport.
+// NewTransport wraps base so response bodies count as received by strategy; nil base means http.DefaultTransport.
 func NewTransport(base http.RoundTripper, strategy string) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -55,8 +51,7 @@ func NewTransport(base http.RoundTripper, strategy string) http.RoundTripper {
 	return &countingTransport{base: base, strategy: strategy}
 }
 
-// NewClient returns an HTTP client whose response bodies count as bytes
-// received from upstream by strategy.
+// NewClient returns an HTTP client whose response bodies count as bytes received from upstream by strategy.
 func NewClient(strategy string) *http.Client {
 	return &http.Client{Transport: NewTransport(nil, strategy)}
 }
@@ -68,8 +63,7 @@ type countingTransport struct {
 
 func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	// A protocol switch hands the body over as a raw connection that callers
-	// type-assert to io.ReadWriteCloser, which a wrapper would hide.
+	// Callers type-assert a protocol switch's body to io.ReadWriteCloser, which a wrapper would hide.
 	if err != nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
 		return resp, err //nolint:wrapcheck
 	}
@@ -77,8 +71,7 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return resp, nil
 }
 
-// countingBody records what was read once, at EOF or Close, whichever comes
-// first: a caller may stop reading without draining, or drain without closing.
+// countingBody records once, at EOF or Close: a caller may stop without draining, or drain without closing.
 type countingBody struct {
 	io.ReadCloser
 	ctx      context.Context //nolint:containedctx

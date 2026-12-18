@@ -10,33 +10,30 @@ import (
 	"github.com/alecthomas/errors"
 )
 
-// lastServedFile is the name of the record inside the mirror root. It sits
-// beside the mirrors rather than in the shared metadata store because the
-// mirror root is a single-writer ReadWriteOnce volume: these timestamps
-// describe that volume's contents and are meaningless apart from it. Keeping
-// them together also means wiping the mirror root wipes the bookkeeping.
+// lastServedFile is the name of the record inside the mirror root.
+//
+// It lives on the mirrors' single-writer volume, not the shared metadata store, because the timestamps describe
+// that volume's contents; wiping the mirror root then wipes the bookkeeping too.
 const lastServedFile = ".last-served.json"
 
-// lastServedGranularity is the coarsest useful resolution for an idle timer
-// measured in days. Recording every request would put a disk write on the
-// serve path for no benefit, so a repository's timestamp is only rewritten
-// once it is this stale — the same trade-off Linux makes with relatime.
+// lastServedGranularity is how stale a timestamp must be before it is rewritten.
+//
+// It keeps a disk write off every serve for an idle timer measured in days, like Linux's relatime.
 const lastServedGranularity = time.Hour
 
 // lastServedStore records when each mirror was last asked for by a client.
-// Writes are write-through so an unclean shutdown cannot lose more than
-// lastServedGranularity of freshness for any repository.
+//
+// Writes are write-through so an unclean shutdown loses at most lastServedGranularity of freshness.
 type lastServedStore struct {
 	path  string
 	mu    sync.Mutex
 	times map[string]time.Time
 }
 
-// loadLastServedStore reads the record under mirrorRoot, treating a missing or
-// unreadable file as empty. A corrupt file must not be fatal: the mirrors
-// themselves are intact and the worst case is that every repository looks
-// freshly served, which delays eviction rather than destroying data.
-func loadLastServedStore(mirrorRoot string) *lastServedStore {
+// loadLastServedStore treats a missing or corrupt record as empty rather than failing.
+//
+// The mirrors are intact; the worst case is delayed eviction, not lost data.
+func loadLastServedStore(mirrorRoot string) *lastServedStore { //nolint:privatedoc // explains why corruption is tolerated
 	s := &lastServedStore{
 		path:  filepath.Join(mirrorRoot, lastServedFile),
 		times: map[string]time.Time{},
@@ -61,9 +58,8 @@ func (s *lastServedStore) get(upstreamURL string) time.Time {
 	return s.times[upstreamURL]
 }
 
-// record stores now for upstreamURL, skipping the write when the stored value
-// is already within lastServedGranularity. It reports whether it wrote.
-func (s *lastServedStore) record(upstreamURL string, now time.Time) (bool, error) {
+// record stores now for upstreamURL unless already within lastServedGranularity, reporting whether it wrote.
+func (s *lastServedStore) record(upstreamURL string, now time.Time) (bool, error) { //nolint:privatedoc // explains the write throttling
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	previous, existed := s.times[upstreamURL]
@@ -72,8 +68,7 @@ func (s *lastServedStore) record(upstreamURL string, now time.Time) (bool, error
 	}
 	s.times[upstreamURL] = now
 	if err := s.flushLocked(); err != nil {
-		// The in-memory time is only there to throttle writes, so keeping one
-		// that never reached disk would suppress the next write too.
+		// The in-memory time throttles writes, so keeping an unpersisted one would suppress the next write too.
 		if existed {
 			s.times[upstreamURL] = previous
 		} else {
@@ -84,18 +79,10 @@ func (s *lastServedStore) record(upstreamURL string, now time.Time) (bool, error
 	return true, nil
 }
 
-// seedMissing records now for each URL that has no record yet, fixing those
-// mirrors' idle clocks at the moment cachew first observed them. URLs that
-// already have a record are left alone, so a real serve time is never
-// overwritten and an unserved mirror keeps ageing across restarts.
+// seedMissing records now for each URL without a record, persisting it so unserved mirrors keep ageing.
 //
-// Persisting the invented time is what makes the clock survive a restart. A
-// mirror discovered on disk with no record would otherwise be re-seeded to now
-// on every process start, so a deployment cadence shorter than mirror-ttl would
-// keep resetting it and it could never be evicted.
-//
-// Takes a batch and flushes at most once: startup discovery seeds every mirror
-// on the volume at the same instant, and a flush rewrites the whole file.
+// Otherwise deploys more frequent than mirror-ttl would reset the clock and the mirror would never be evicted.
+// It flushes once per batch because startup seeds every mirror at once and a flush rewrites the whole file.
 func (s *lastServedStore) seedMissing(upstreamURLs []string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,9 +98,7 @@ func (s *lastServedStore) seedMissing(upstreamURLs []string, now time.Time) erro
 		return nil
 	}
 	if err := s.flushLocked(); err != nil {
-		// Keeping unpersisted seeds in memory would make a later seeding attempt
-		// skip them, and record() would throttle against a time that was never
-		// written, so a transient failure would suppress both until restart.
+		// Unpersisted seeds left in memory would make later seeding skip them and record() throttle against them.
 		for _, url := range added {
 			delete(s.times, url)
 		}
@@ -122,9 +107,8 @@ func (s *lastServedStore) seedMissing(upstreamURLs []string, now time.Time) erro
 	return nil
 }
 
-// forget drops upstreamURL, so an evicted repository does not linger in the
-// record and re-appear as ancient if it is cloned again later.
-func (s *lastServedStore) forget(upstreamURL string) error {
+// forget stops an evicted repository re-appearing as ancient if it is cloned again.
+func (s *lastServedStore) forget(upstreamURL string) error { //nolint:privatedoc // explains why eviction must forget
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.times[upstreamURL]; !ok {
@@ -143,8 +127,7 @@ func (s *lastServedStore) flushLocked() error {
 	if err != nil {
 		return errors.Wrap(err, "marshal last-served record")
 	}
-	// Write-and-rename: a torn file here would reset every repository's idle
-	// clock, and rename is atomic within the mirror root's filesystem.
+	// Write-and-rename because a torn file would reset every repository's idle clock.
 	tmp, err := os.CreateTemp(filepath.Dir(s.path), lastServedFile+".*")
 	if err != nil {
 		return errors.Wrap(err, "create last-served temp file")

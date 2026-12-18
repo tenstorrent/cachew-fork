@@ -39,8 +39,9 @@ func TestMemoryEvictionKeepsRecentlyRead(t *testing.T) {
 			assert.NoError(t, err)
 			defer c.Close()
 
-			// Two ~500KB entries fit inside the 1MB limit, so nothing is evicted before the read below. The read
-			// entry gets the earliest expiry so that an expiry-ordered eviction would pick it first.
+			// Two ~500KB entries fit inside the 1MB limit, so nothing is evicted before the read below.
+			//
+			// The read entry gets the earliest expiry so that an expiry-ordered eviction would pick it first.
 			writeMemoryEntry(ctx, t, c, read, time.Hour)
 			writeMemoryEntry(ctx, t, c, unread, 2*time.Hour)
 			time.Sleep(time.Millisecond)

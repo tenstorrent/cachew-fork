@@ -669,11 +669,9 @@ func FuzzJobScheduler(f *testing.F) {
 	})
 }
 
-// TestJobSchedulerWithQueuePrefixIsolatesQueues verifies that WithQueuePrefix
-// prefixes the queue name (not the job id), so that two prefixed schedulers
-// submitting to a same-named queue don't serialize against each other. If the
-// prefix were (incorrectly) applied to the job id, both submissions would
-// land on the same underlying "gc" queue and only one would run at a time.
+// TestJobSchedulerWithQueuePrefixIsolatesQueues verifies WithQueuePrefix prefixes the queue name, not the job id.
+//
+// Prefixing the job id would put both schedulers on one "gc" queue, serializing them.
 func TestJobSchedulerWithQueuePrefixIsolatesQueues(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	ctx, cancel := context.WithCancel(ctx)
@@ -793,9 +791,7 @@ func TestJobSchedulerPeriodicRegistrationIsIdempotent(t *testing.T) {
 		single.Add(1)
 		return nil
 	})
-	// The git strategy registers the same maintenance jobs for a repository
-	// from several code paths, so the duplicate registration below is the shape
-	// that used to silently multiply a job's real rate.
+	// The git strategy registers the same maintenance jobs from several paths, which used to multiply a job's rate.
 	for range 4 {
 		scheduler.SubmitPeriodicJob("queue-doubled", "periodic", 20*time.Millisecond, func(_ context.Context) error {
 			doubled.Add(1)
@@ -806,9 +802,7 @@ func TestJobSchedulerPeriodicRegistrationIsIdempotent(t *testing.T) {
 	eventually(t, 2*time.Second, func() bool { return single.Load() >= 5 },
 		"singly-registered job should fire repeatedly")
 
-	// Compare against the singly-registered job rather than a wall-clock count:
-	// both queues run under the same scheduler and timing, so a chain-per-
-	// registration would show up as a multiple here regardless of machine speed.
+	// Compare against the single job rather than wall-clock so the check is independent of machine speed.
 	got, want := doubled.Load(), single.Load()
 	assert.True(t, got <= want+2,
 		"four registrations should not outpace one: got %d runs vs %d for a single registration", got, want)
@@ -857,8 +851,7 @@ func TestJobSchedulerCancelledPeriodicJobCanBeReRegistered(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	afterCancel := executions.Load()
 
-	// A repository that is evicted and later requested again re-registers its
-	// maintenance jobs, so cancellation must not poison the key permanently.
+	// An evicted then re-requested repository re-registers its jobs, so cancellation must not poison the key.
 	scheduler.SubmitPeriodicJob("queue1", "periodic", 20*time.Millisecond, run)
 	eventually(t, time.Second, func() bool { return executions.Load() > afterCancel },
 		"re-registered job should run again after cancellation")

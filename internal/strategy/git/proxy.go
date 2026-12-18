@@ -18,8 +18,6 @@ func (s *Strategy) forwardToUpstream(w http.ResponseWriter, r *http.Request, hos
 	s.proxy.ServeHTTP(w, r)
 }
 
-// newUpstreamProxy builds the reverse proxy that forwards requests to upstreams,
-// counting the bytes it receives from them.
 func (s *Strategy) newUpstreamProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite:   s.rewriteUpstream,
@@ -33,11 +31,9 @@ func (s *Strategy) newUpstreamProxy(transport http.RoundTripper) *httputil.Rever
 
 // rewriteUpstream retargets an outbound proxy request at its upstream.
 //
-// Rewrite strips inbound forwarding headers, where the deprecated Director
-// appended the client to them. Carrying X-Forwarded-For across keeps the chain
-// upstreams see unchanged. SetXForwarded's Host and Proto headers are dropped
-// because they would expose cachew's own address to every upstream.
-func (s *Strategy) rewriteUpstream(pr *httputil.ProxyRequest) {
+// Rewrite strips inbound forwarding headers, so X-Forwarded-For is carried across to keep the chain upstreams see.
+// SetXForwarded's Host and Proto are dropped because they would expose cachew's own address to every upstream.
+func (s *Strategy) rewriteUpstream(pr *httputil.ProxyRequest) { //nolint:privatedoc // explains the forwarding-header handling
 	pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 	pr.SetXForwarded()
 	pr.Out.Header.Del("X-Forwarded-Host")
@@ -47,11 +43,8 @@ func (s *Strategy) rewriteUpstream(pr *httputil.ProxyRequest) {
 
 // directUpstream retargets a cachew request at the upstream it proxies for.
 //
-// cachew's GitHub App credentials are attached only on paths where the client
-// has already been authorized against this repository; on pass-through paths
-// the client's Authorization header is left exactly as it arrived, absent
-// included, so upstream authorizes the client rather than cachew. See
-// mayUseServiceCredentials.
+// App credentials are attached only where the client is already authorized for this repo (see mayUseServiceCredentials).
+// On pass-through paths the client's Authorization is left as it arrived, absent included, so upstream authorizes the client.
 func (s *Strategy) directUpstream(req *http.Request) {
 	pathValue := req.PathValue("path")
 

@@ -10,8 +10,9 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// A read past halfway through an entry's TTL slides its expiry forward, so an
-// object in demand stays cached instead of expiring on a fixed schedule.
+// A read past halfway through an entry's TTL slides its expiry forward.
+//
+// An object in demand stays cached instead of expiring on a fixed schedule.
 func TestDiskReadExtendsTTL(t *testing.T) {
 	dir := t.TempDir()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -32,9 +33,9 @@ func TestDiskReadExtendsTTL(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, w.Close())
 
-	// Past half the TTL, so the read can slide expiry. Three more reads at the
-	// same spacing carry the entry well past its original 1s expiry, which is
-	// what proves the slide rather than a long initial TTL.
+	// Past half the TTL, so the read can slide expiry.
+	//
+	// Repeated reads carry the entry well past its original 1s expiry, proving the slide.
 	for range 4 {
 		time.Sleep(600 * time.Millisecond)
 		r, _, err := c.Open(ctx, key)
@@ -48,8 +49,9 @@ func TestDiskReadExtendsTTL(t *testing.T) {
 	assert.Error(t, err, "entry outlived its TTL after reads stopped")
 }
 
-// Expiry slides by the entry's own TTL, never by max-ttl. A caller that asks
-// for a short-lived object must keep getting one, even when max-ttl is larger.
+// Expiry slides by the entry's own TTL, never by max-ttl.
+//
+// A caller that asks for a short-lived object must keep getting one.
 func TestDiskReadDoesNotPromoteShortTTLToMaxTTL(t *testing.T) {
 	dir := t.TempDir()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -82,8 +84,8 @@ func TestDiskReadDoesNotPromoteShortTTLToMaxTTL(t *testing.T) {
 }
 
 // Stat is a read, so it must keep an entry alive for LRU as Open does.
-// Otherwise a client that only stats an object lets it be evicted while still
-// using it.
+//
+// Otherwise a client that only stats an object lets it be evicted while still using it.
 func TestDiskEvictionKeepsRecentlyStatted(t *testing.T) {
 	for _, read := range []struct {
 		name string
@@ -118,8 +120,7 @@ func TestDiskEvictionKeepsRecentlyStatted(t *testing.T) {
 			untouched := cache.NewKey("untouched")
 			overflow := cache.NewKey("overflow")
 
-			// Spacing exceeds evict-interval, which is also the window over
-			// which a read's LRU bump is throttled.
+			// Spacing exceeds evict-interval, which is also the read LRU-bump throttle window.
 			writeDiskEntry(ctx, t, c, touched)
 			time.Sleep(60 * time.Millisecond)
 			writeDiskEntry(ctx, t, c, untouched)
@@ -141,8 +142,9 @@ func TestDiskEvictionKeepsRecentlyStatted(t *testing.T) {
 	}
 }
 
-// Lowering the limit at runtime is how a shared storage budget gives space to
-// another component, so it must reclaim now, not at the next tick.
+// Lowering the limit at runtime must reclaim now, not at the next tick.
+//
+// It is how a shared storage budget gives space to another component.
 func TestDiskSetSizeLimitEvictsImmediately(t *testing.T) {
 	dir := t.TempDir()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -169,8 +171,7 @@ func TestDiskSetSizeLimitEvictsImmediately(t *testing.T) {
 	c.SetSizeLimit(ctx, 512*1024)
 	assert.Equal(t, int64(512*1024), c.SizeLimit())
 
-	// Polled through the metadata count, not by opening an entry, because a read
-	// would re-rank the LRU order the assertions below depend on.
+	// Poll the metadata count, not Open: a read would re-rank the LRU order asserted below.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		stats, err := c.Stats(ctx)
@@ -189,9 +190,10 @@ func TestDiskSetSizeLimitEvictsImmediately(t *testing.T) {
 	assert.NoError(t, r.Close())
 }
 
-// Sweeps also run on SetSizeLimit and on every writer close, not just on
-// evict-interval, so a read whose LRU bump was throttled must still rank as
-// recent. Otherwise the most recently used entry is the one evicted.
+// A read whose LRU bump was throttled must still rank as recent.
+//
+// Sweeps also run on SetSizeLimit and writer close, not just on evict-interval;
+// otherwise the most recently used entry is the one evicted.
 func TestDiskEvictionKeepsReadThrottledInsideInterval(t *testing.T) {
 	dir := t.TempDir()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -200,8 +202,7 @@ func TestDiskEvictionKeepsReadThrottledInsideInterval(t *testing.T) {
 		Root:    dir,
 		LimitMB: 10,
 		MaxTTL:  time.Hour,
-		// Long enough that every read below is inside the throttle window and no
-		// sweep can be the ticker's doing.
+		// Every read is inside the throttle window and no sweep is the ticker's doing.
 		EvictInterval: time.Hour,
 	})
 	assert.NoError(t, err)
@@ -217,8 +218,7 @@ func TestDiskEvictionKeepsReadThrottledInsideInterval(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, r.Close())
 
-	// Two 500KB entries against a 512KB ceiling: one must go, and it must be the
-	// untouched one.
+	// Two 500KB entries against a 512KB ceiling: the untouched one must go.
 	c.SetSizeLimit(ctx, 512*1024)
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -239,8 +239,9 @@ func TestDiskEvictionKeepsReadThrottledInsideInterval(t *testing.T) {
 	assert.NoError(t, r.Close())
 }
 
-// The configured limit-mb caps what a shared budget can hand out, so a caller
-// cannot grow the cache past what the operator allowed.
+// The configured limit-mb caps what a shared budget can hand out.
+//
+// A caller cannot grow the cache past what the operator allowed.
 func TestDiskSetSizeLimitCappedByConfiguredLimit(t *testing.T) {
 	dir := t.TempDir()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -260,8 +261,7 @@ func TestDiskSetSizeLimitCappedByConfiguredLimit(t *testing.T) {
 	c.SetSizeLimit(ctx, 100*1024*1024)
 	assert.Equal(t, configured, c.SizeLimit())
 
-	// A non-positive limit would evict everything and miss every request, so it
-	// is ignored.
+	// A non-positive limit would evict everything and miss every request, so it is ignored.
 	c.SetSizeLimit(ctx, 0)
 	assert.Equal(t, configured, c.SizeLimit())
 	c.SetSizeLimit(ctx, -1)

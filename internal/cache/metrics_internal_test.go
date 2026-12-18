@@ -15,20 +15,17 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/metrics"
 )
 
-// The Prometheus exporter rewrites instrument names from their unit. A counter
-// measured in "By" can gain a _bytes suffix, and any counter can gain _total, so
-// the scraped name is not the OTel name with dots replaced. The Grafana
-// dashboard queries these names literally, so pin them here.
+// The Grafana dashboard queries these series names literally, so pin them here.
+//
+// The Prometheus exporter rewrites names from their unit (_bytes, _total), so they are not just the OTel names.
 func TestCacheMetricSeriesNames(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 
-	// metrics.New sets the global meter provider. Restore it, or later tests
-	// bind to one this test closes.
+	// metrics.New sets the global meter provider; restore it, or later tests bind to one this test closes.
 	prevProvider := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(prevProvider) })
 
-	// Must come before newCacheMetrics, because instruments bind to whatever
-	// provider is global at construction.
+	// Must come before newCacheMetrics, because instruments bind to whatever provider is global at construction.
 	client, err := metrics.New(ctx, metrics.Config{
 		ServiceName:      "cachew-cache-metrics-test",
 		Port:             0,
@@ -152,8 +149,7 @@ func TestDiskCloseStopsPublishingSizeLimit(t *testing.T) {
 
 	assert.Equal(t, "", sizeLimitValue(t, client), "a closed cache kept publishing a limit nothing enforces")
 
-	// Every disk cache labels the series backend="disk", so a registration the
-	// closed one left behind would collide with this one on the same series.
+	// Every disk cache labels the series backend="disk", so a leftover registration would collide with this one.
 	second, err := NewDisk(ctx, DiskConfig{
 		Root:          root,
 		LimitMB:       32,
@@ -175,10 +171,8 @@ func scrape(t *testing.T, client *metrics.Client) string {
 	return w.Body.String()
 }
 
-// sizeLimitValue returns the scraped value of cachew_cache_size_limit_bytes, or
-// "" when the series is absent. Matched by prefix rather than on a full line
-// because the exporter appends otel_scope_* labels of its own.
-func sizeLimitValue(t *testing.T, client *metrics.Client) string {
+// Matched by prefix rather than full line because the exporter appends its own otel_scope_* labels.
+func sizeLimitValue(t *testing.T, client *metrics.Client) string { //nolint:privatedoc // explains the prefix match
 	t.Helper()
 	for line := range strings.Lines(scrape(t, client)) {
 		if !strings.HasPrefix(line, "cachew_cache_size_limit_bytes{") {

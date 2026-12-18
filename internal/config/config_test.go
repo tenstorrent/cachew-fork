@@ -240,10 +240,9 @@ func TestLoadRequiresMetadataBackend(t *testing.T) {
 	assert.Contains(t, err.Error(), "expected a metadata backend")
 }
 
-// TestLoadAPIV1Block pins that the object API can be configured explicitly. The
-// strategy is enabled implicitly, so an explicit block must replace that
-// implicit one rather than adding a second: building apiv1 twice registers its
-// routes twice, which http.ServeMux panics on.
+// TestLoadAPIV1Block pins that an explicit apiv1 block replaces the implicit one.
+//
+// Building apiv1 twice registers its routes twice, which http.ServeMux panics on.
 func TestLoadAPIV1Block(t *testing.T) {
 	tests := []struct {
 		name    string

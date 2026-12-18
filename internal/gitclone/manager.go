@@ -42,13 +42,11 @@ const (
 // Interrupted clones can leave these behind, so DiscoverExisting skips and removes them on startup.
 const cloneTempPrefix = ".clone-"
 
-// bytesPerMB matches how the rest of cachew reads a megabyte config value,
-// which is mebibytes despite the name.
+// bytesPerMB matches how the rest of cachew reads a megabyte config value: mebibytes, despite the name.
 const bytesPerMB = 1024 * 1024
 
 const (
-	// DefaultFetchInterval is the cadence used when Config.FetchInterval is
-	// unset, and the base of the background fetch backoff.
+	// DefaultFetchInterval applies when Config.FetchInterval is unset, and is the base of the background fetch backoff.
 	DefaultFetchInterval = 15 * time.Minute
 
 	// DefaultFetchLowSpeedLimit applies when Config.FetchLowSpeedLimit is unset.
@@ -56,10 +54,10 @@ const (
 	// DefaultFetchLowSpeedTime applies when Config.FetchLowSpeedTime is unset.
 	DefaultFetchLowSpeedTime = 60 * time.Second
 
-	// MaxFetchBackoff caps the backoff between failed background fetches. An
-	// hour is long enough that a permanently broken mirror (deleted upstream,
-	// revoked credentials) costs almost nothing, while still recovering
-	// reasonably promptly once upstream is healthy again.
+	// MaxFetchBackoff caps the backoff between failed background fetches.
+	//
+	// An hour makes a permanently broken mirror (deleted upstream, revoked credentials)
+	// cost almost nothing while still recovering promptly once upstream is healthy.
 	MaxFetchBackoff = time.Hour
 )
 
@@ -104,9 +102,7 @@ type Config struct {
 	PruneTimeout       time.Duration `hcl:"prune-timeout,optional" help:"Upper bound for the pruning repack, which rewrites every pack and so takes much longer than the geometric repack that repack-timeout bounds." default:"1h"`
 	PruneGrace         time.Duration `hcl:"prune-grace,optional" help:"How long an unreachable object is kept before the pruning repack deletes it, measured from when the object was last packed rather than from when it stopped being reachable, since that is the only date git records. The first prune to see it unreachable moves it into a cruft pack and a later prune deletes it once the window has elapsed, which keeps a force-push from dropping an object a client is still mid-transfer on: upload-pack serves the mirror without a lock. An object written before the window and orphaned inside it is reclaimed immediately. 0 deletes every unreachable object on the first prune that sees it." default:"24h"`
 	MaxCruftSizeMB     int           `hcl:"max-cruft-size-mb,optional" help:"Largest cruft pack the pruning repack will write, in megabytes. Above this git splits the unreachable objects across several cruft packs, which bounds the size of any one pack and of the memory the write needs. On its own it does not bound the work a prune does: because every prune expires objects, git still reads and rewrites every existing cruft pack on every run, so by itself this is not an I/O bound on a large unreachable set. Setting prune-expire-interval as well makes most prunes skip the expiration, which is what lets git leave the cruft packs that have reached this size alone. Requires git 2.43 or newer, which added --max-cruft-size; older git fails the prune. 0 writes a single cruft pack." default:"0"`
-	// Inert without MaxCruftSizeMB: the repack it selects saves work only by
-	// leaving cruft packs that have reached a size alone, and that is the
-	// setting which supplies the size. See cruftExpireDue.
+	// Inert without MaxCruftSizeMB, which supplies the size of cruft packs its repack leaves alone. See cruftExpireDue.
 	PruneExpireInterval time.Duration `hcl:"prune-expire-interval,optional" help:"How long between the prunes that actually delete expired unreachable objects. Takes effect only alongside max-cruft-size-mb: set on its own it changes nothing, because the cheaper repack it selects saves work by leaving cruft packs that have reached max-cruft-size-mb untouched, and there is no such size to leave alone. With both set, a prune that comes round before this interval has elapsed only combines the cruft packs below that size and deletes nothing, and the full rewrite that expires objects is paid for once per interval instead of once per prune-interval. The tradeoff is delete latency: an unreachable object can now outlive prune-grace by up to this interval before it is physically removed. Storage is still bounded meanwhile, since the combining prune keeps consolidating fresh cruft; the objects are just not deleted until the next expiring prune. Requires git 2.50 or newer, which added --combine-cruft-below-size; older git fails the combining prune. 0 expires on every prune." default:"0"`
 	RepackThreads       int           `hcl:"repack-threads,optional" help:"Threads for git repack operations. Limits memory since pack.windowMemory is per thread; pack.deltaCacheSize is one cap per pack-objects process. 0 = pack-threads." default:"4"`
 	MirrorTTL           time.Duration `hcl:"mirror-ttl,optional" help:"Delete a mirrored repository that no client has requested for this long. Its next request re-clones it, so keep this well above mirror-snapshot-interval or eviction turns a warm serve into a cold one. 0 disables idle eviction." default:"0"`
@@ -152,14 +148,12 @@ type Repository struct {
 	credentialProvider CredentialProvider
 	lsRemoteRuns       atomic.Int64
 	fetchActive        atomic.Bool // true while an executeFetch call is running
-	// serves counts client requests currently reading this mirror. The
-	// upload-pack path deliberately takes no lock — a read lock held for the
-	// length of a clone stream would block every fetch — so this counter is
-	// the only thing that can tell an evictor the directory is still in use.
+	// serves counts client requests currently reading this mirror.
+	//
+	// upload-pack takes no lock (a read lock held for a clone stream would block every fetch),
+	// so this is the only thing that tells an evictor the directory is still in use.
 	serves int
-	// evicting closes the admission gate while the repository is being
-	// removed, so a request arriving mid-eviction re-clones rather than
-	// reading a directory about to be renamed out from under it.
+	// evicting closes admission during removal, so a request mid-eviction re-clones instead of reading a vanishing directory.
 	evicting   bool
 	lastServed time.Time
 }
@@ -172,15 +166,13 @@ type Manager struct {
 	clones             map[string]*Repository
 	credentialProvider CredentialProvider
 	lastServed         *lastServedStore
-	// removeAll deletes a staged mirror during eviction. Indirected so tests can
-	// reach the unlinked-but-not-reclaimed path, which otherwise needs a
-	// filesystem failure.
-	removeAll func(string) error
-	// leftovers holds staged mirrors whose deletion failed. They still take up
-	// space but belong to no repository in All(), so ReclaimLeftovers retries
-	// and accounts for them.
-	leftovers   map[string]struct{}
+	// removeAll deletes a staged mirror during eviction; indirected so tests can reach the unlinked-but-not-reclaimed path.
+	removeAll   func(string) error
 	leftoversMu sync.Mutex
+	// leftovers holds staged mirrors whose deletion failed.
+	//
+	// They take space but belong to no repository in All(), so ReclaimLeftovers retries and accounts for them.
+	leftovers map[string]struct{}
 }
 
 // ManagerProvider is a function that lazily creates a singleton Manager.
@@ -246,9 +238,7 @@ func NewManager(ctx context.Context, config Config, credentialProvider Credentia
 		config.RepackTimeout = 10 * time.Minute
 	}
 
-	// Also covers negatives: a non-positive timeout cancels the prune context
-	// before the first command starts, so every prune would fail rather than
-	// run unbounded.
+	// Also covers negatives, which would cancel the prune context before its first command, failing every prune.
 	if config.PruneTimeout <= 0 {
 		config.PruneTimeout = 1 * time.Hour
 	}
@@ -310,14 +300,12 @@ func (m *Manager) GetOrCreate(ctx context.Context, upstreamURL string) (*Reposit
 		return nil, err
 	}
 
-	// Checked before the repository is built: whether the mirror is already on
-	// disk decides both its initial state and whether its idle clock is
-	// persisted.
+	// Checked before building the repository: being on disk decides its initial state and whether its idle clock persists.
 	_, headErr := os.Lstat(filepath.Join(clonePath, "HEAD"))
 	onDisk := headErr == nil
 
-	// A failed write leaves the mirrors intact; the only consequence is that
-	// the next restart re-seeds this one, so serving continues.
+	// A failed write leaves the mirrors intact; the next restart just re-seeds this one, so serving continues.
+
 	lastServed, err := m.seedLastServed(upstreamURL, onDisk)
 	if err != nil {
 		logging.FromContext(ctx).WarnContext(ctx,
@@ -377,22 +365,11 @@ func (m *Manager) All() []*Repository {
 	return repos
 }
 
-// seedLastServed returns the recorded last-served time for a repository, or
-// the current time if there is none. Treating an unrecorded repository as
-// freshly served is the safe default: mirrors that predate the record, or
-// whose record was lost, then get a full idle period before they can be
-// evicted rather than being deleted the first time the evictor runs.
+// seedLastServed treats an unrecorded repository as freshly served, so it gets a full idle period before eviction.
 //
-// onDisk marks a mirror that already exists, whose invented time is persisted
-// so the idle clock runs from first observation and survives a restart.
-// Re-seeding it to now on every start would hand it a fresh idle period each
-// time, and a pod redeployed more often than mirror-ttl would never evict it.
-// Nothing is persisted for a repository with no mirror yet: it is about to be
-// served, and MarkServed records that.
-//
-// The returned time is usable even when persisting it fails, so callers decide
-// whether that failure is worth reporting.
-func (m *Manager) seedLastServed(upstreamURL string, onDisk bool) (time.Time, error) {
+// An onDisk mirror's seed is persisted: re-seeding on every start would never evict a pod redeployed
+// more often than mirror-ttl. The returned time is usable even when persisting fails.
+func (m *Manager) seedLastServed(upstreamURL string, onDisk bool) (time.Time, error) { //nolint:privatedoc // explains why the seed is persisted
 	if recorded := m.lastServed.get(upstreamURL); !recorded.IsZero() {
 		return recorded, nil
 	}
@@ -406,8 +383,8 @@ func (m *Manager) seedLastServed(upstreamURL string, onDisk bool) (time.Time, er
 }
 
 // MarkServed records that a client has just been served from this repository.
-// The persistent record is only rewritten once it falls behind by
-// lastServedGranularity, so this is cheap enough for the request path.
+//
+// The persistent record is only rewritten once it falls behind by lastServedGranularity, so this is cheap.
 func (m *Manager) MarkServed(repo *Repository) error {
 	now := time.Now()
 	repo.metaMu.Lock()
@@ -419,8 +396,7 @@ func (m *Manager) MarkServed(repo *Repository) error {
 	return nil
 }
 
-// IdleMirrors returns the ready repositories no client has requested for at
-// least ttl. A non-positive ttl disables idle eviction and returns nothing.
+// IdleMirrors returns the ready repositories no client has requested for at least ttl; none if ttl is non-positive.
 func (m *Manager) IdleMirrors(ttl time.Duration) []*Repository {
 	if ttl <= 0 {
 		return nil
@@ -436,9 +412,9 @@ func (m *Manager) IdleMirrors(ttl time.Duration) []*Repository {
 	return idle
 }
 
-// BeginServe opens the admission gate for a request that is about to read the
-// mirror, reporting false if the repository is being evicted and the caller
-// should treat it as absent. Every true result must be paired with EndServe.
+// BeginServe admits a request about to read the mirror, or reports false if it is being evicted and should be treated as absent.
+//
+// Every true result must be paired with EndServe.
 func (r *Repository) BeginServe() bool {
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
@@ -466,10 +442,10 @@ func (r *Repository) LastServed() time.Time {
 }
 
 // beginEvict closes the admission gate if the repository is idle and ready.
-// Setting the flag before checking serves is what makes the check sound: a
-// request that passes BeginServe after this point cannot exist, so a zero
-// count here means no reader can appear later.
-func (r *Repository) beginEvict(cutoff time.Time) bool {
+//
+// Setting the flag before checking serves makes the check sound: no request can pass BeginServe
+// afterwards, so a zero count means no reader can appear later.
+func (r *Repository) beginEvict(cutoff time.Time) bool { //nolint:privatedoc // explains the ordering that makes the check sound
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	r.metaMu.Lock()
@@ -491,17 +467,10 @@ func (r *Repository) abortEvict() {
 	r.evicting = false
 }
 
-// Evict removes an idle mirror from disk and forgets it, so that the next
-// request for it clones afresh. It declines, returning false, if the
-// repository stopped being idle or is busy — a fetch, snapshot or repack in
-// flight holds the fetch semaphore, and losing that race simply defers
-// eviction to the next scan.
+// Evict removes an idle mirror from disk and forgets it, declining if it is no longer idle or holds the fetch semaphore.
 //
-// The caller must first stop the repository's periodic maintenance jobs;
-// otherwise they keep firing against a directory that no longer exists.
-//
-// A true return means the mirror was unlinked. Use EvictForQuota to find out
-// whether the space was reclaimed.
+// The caller must first stop the repository's maintenance jobs, or they fire at a missing directory.
+// True means unlinked, not reclaimed; use EvictForQuota to learn whether the space was freed.
 func (m *Manager) Evict(ctx context.Context, repo *Repository, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		return false, nil
@@ -510,32 +479,24 @@ func (m *Manager) Evict(ctx context.Context, repo *Repository, ttl time.Duration
 	return result.Unlinked, err
 }
 
-// EvictForQuota removes a mirror that is over a storage budget rather than
-// idle, so it requires no idleness: a cutoff of now admits every repository.
+// EvictForQuota removes a mirror over a storage budget whether or not it is idle, still declining one in use.
 //
-// In-flight protections are unchanged. A repository being read holds a serve
-// reservation, and a fetch, snapshot or repack holds the fetch semaphore, so
-// this declines instead of deleting a directory in use. As with Evict, the
-// caller must stop the repository's periodic maintenance jobs first.
-//
-// The result is meaningful even with an error, see [EvictResult]. A caller
-// enforcing a byte budget must count Reclaimed, not Unlinked.
+// As with Evict, the caller must stop maintenance jobs first. The result is meaningful even with
+// an error, see [EvictResult]; a byte budget must count Reclaimed, not Unlinked.
 func (m *Manager) EvictForQuota(ctx context.Context, repo *Repository) (EvictResult, error) {
 	return m.evictAt(ctx, repo, time.Now())
 }
 
-// EvictResult reports how far an eviction got. The two steps fail
-// independently and mean different things to a caller.
+// EvictResult reports how far an eviction got; the two steps fail independently.
 type EvictResult struct {
-	// Unlinked is set once the mirror is renamed out of its serving path and
-	// dropped from the manager. It no longer serves requests or appears in
-	// All(), so its maintenance jobs must stay cancelled whatever else failed.
+	// Unlinked is set once the mirror is renamed out of its serving path and dropped from the manager.
+	//
+	// It no longer appears in All(), so its maintenance jobs must stay cancelled whatever else failed.
 	Unlinked bool
-	// Reclaimed is set once the staged copy is deleted. Unlinked without
-	// Reclaimed means the bytes are still on the volume in a temp directory no
-	// scan attributes to a mirror, so a byte budget must not count them freed.
-	// The path is kept for [Manager.ReclaimLeftovers] to retry, and
-	// DiscoverExisting sweeps up anything left at the next start.
+	// Reclaimed is set once the staged copy is deleted.
+	//
+	// Without it the bytes remain in a temp directory no scan attributes, so a byte budget must not count
+	// them freed; [Manager.ReclaimLeftovers] retries and DiscoverExisting sweeps them at the next start.
 	Reclaimed bool
 }
 
@@ -545,12 +506,10 @@ func (m *Manager) rememberLeftover(path string) {
 	m.leftovers[path] = struct{}{}
 }
 
-// ReclaimLeftovers retries deleting staged mirrors whose removal failed, and
-// returns the paths still on the volume.
+// ReclaimLeftovers retries deleting staged mirrors whose removal failed, and returns the paths still on the volume.
 //
-// Those bytes belong to no repository in All(), so nothing else looks at them
-// before a restart. A byte budget must keep counting them until a retry
-// succeeds, or it gives the same space away twice.
+// Nothing else sees those bytes before a restart, so a byte budget must keep counting them
+// until a retry succeeds, or it gives the same space away twice.
 func (m *Manager) ReclaimLeftovers() (remaining []string, err error) {
 	m.leftoversMu.Lock()
 	paths := slices.Sorted(maps.Keys(m.leftovers))
@@ -558,8 +517,7 @@ func (m *Manager) ReclaimLeftovers() (remaining []string, err error) {
 
 	var errs []error
 	for _, path := range paths {
-		// A vanished directory counts as reclaimed: something else, a restart's
-		// DiscoverExisting or an operator, already freed the space.
+		// A vanished directory counts as reclaimed: something else already freed the space.
 		if rmErr := m.removeAll(path); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 			remaining = append(remaining, path)
 			errs = append(errs, errors.Wrapf(rmErr, "delete leftover staged mirror %s", path))
@@ -572,8 +530,7 @@ func (m *Manager) ReclaimLeftovers() (remaining []string, err error) {
 	return remaining, errors.Join(errs...)
 }
 
-// MirrorsByLastServed returns the ready repositories, least recently served
-// first, which is the order to reclaim them in.
+// MirrorsByLastServed returns the ready repositories, least recently served first, the order to reclaim them in.
 func (m *Manager) MirrorsByLastServed() []*Repository {
 	var ready []*Repository
 	for _, repo := range m.All() {
@@ -596,10 +553,10 @@ func (m *Manager) evictAt(ctx context.Context, repo *Repository, cutoff time.Tim
 	}
 	result := EvictResult{}
 	err := repo.WithFetchExclusion(ctx, func() error {
-		// Rename before deleting. A straggler git process keeps working
-		// through its open descriptors, while any new path lookup fails at
-		// once instead of reading a half-deleted repository. The temp prefix
-		// makes DiscoverExisting clean up the leftovers if we die mid-delete.
+		// Rename before deleting, so new path lookups fail at once instead of reading a half-deleted repository.
+		//
+		// Straggler git processes keep working through open descriptors; the temp
+		// prefix makes DiscoverExisting clean up if we die mid-delete.
 		trash, err := os.MkdirTemp(m.config.MirrorRoot, cloneTempPrefix+"evicted-")
 		if err != nil {
 			return errors.Wrap(err, "create eviction temp dir")
@@ -618,9 +575,7 @@ func (m *Manager) evictAt(ctx context.Context, repo *Repository, cutoff time.Tim
 		repo.mu.Unlock()
 		result.Unlinked = true
 		if err := m.removeAll(trash); err != nil {
-			// The staged copy still occupies trash, so the bytes are not freed.
-			// Remember it: nothing else finds it before the next start, and a
-			// budget that stops counting it hands the space to the cache.
+			// The bytes are not freed and nothing else finds them before restart, so remember them for the budget.
 			m.rememberLeftover(trash)
 			return errors.Wrapf(err, "delete evicted mirror %s (left at %s)", repo.upstreamURL, trash)
 		}
@@ -633,8 +588,7 @@ func (m *Manager) evictAt(ctx context.Context, repo *Repository, cutoff time.Tim
 	}
 	if result.Unlinked {
 		if err := m.lastServed.forget(repo.upstreamURL); err != nil {
-			// Bookkeeping only, and it runs after the delete, so the space is
-			// reclaimed either way.
+			// Bookkeeping only; it runs after the delete, so the space is reclaimed either way.
 			return result, errors.Wrap(err, "forget last served")
 		}
 	}
@@ -645,8 +599,8 @@ func (m *Manager) evictAt(ctx context.Context, repo *Repository, cutoff time.Tim
 //
 // It also removes temporary clone directories left by interrupted clones.
 func (m *Manager) DiscoverExisting(ctx context.Context) ([]*Repository, error) {
-	// Removing through the root keeps a temp dir swapped for a symlink mid-walk
-	// from deleting anything outside the mirror root.
+	// Removing through the root stops a temp dir swapped for a symlink mid-walk from deleting outside it.
+
 	mirrorRoot, err := os.OpenRoot(m.config.MirrorRoot)
 	if err != nil {
 		return nil, errors.Wrap(err, "open mirror root")
@@ -800,13 +754,8 @@ func (r *Repository) NeedsFetch(fetchInterval time.Duration) bool {
 
 // FetchInFlight reports whether executeFetch is currently running.
 //
-// Why: lastFetchAttempt is stamped on entry, not completion, so NeedsFetch
-// cannot tell an in-progress fetch from one that just finished. Check this
-// before treating the cooldown as a reason to skip a coalescing wait. A
-// caller that waits may still block up to the in-flight fetch's timeout.
-//
-// Not based on fetchSem: that lock is also held by non-fetch operations
-// (e.g. WithFetchExclusion's snapshot tar).
+// NeedsFetch cannot tell an in-progress fetch from a finished one, since lastFetchAttempt is stamped
+// on entry. Not based on fetchSem, which non-fetch operations such as snapshot tars also hold.
 func (r *Repository) FetchInFlight() bool {
 	return r.fetchActive.Load()
 }
@@ -818,10 +767,9 @@ func (r *Repository) FetchFailures() int {
 	return r.fetchFailures
 }
 
-// BackgroundFetchBackoff returns how much longer a background fetch must be
-// deferred after consecutive fetch failures, or zero if one may run now. The
-// backoff starts at base and doubles per failure up to MaxFetchBackoff; a
-// successful fetch clears it.
+// BackgroundFetchBackoff returns how much longer a background fetch must be deferred after failures, or zero.
+//
+// It starts at base and doubles per failure up to MaxFetchBackoff; a successful fetch clears it.
 func (r *Repository) BackgroundFetchBackoff(base time.Duration) time.Duration {
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
@@ -855,10 +803,9 @@ func (r *Repository) CloneAuthBackoff(base time.Duration) time.Duration {
 	return max(remaining, 0)
 }
 
-// FetchBackoff returns the interval to wait after the given number of
-// consecutive fetch failures, starting at base and doubling per failure,
-// capped at MaxFetchBackoff. Zero failures means no backoff, so healthy
-// mirrors keep their normal cadence.
+// FetchBackoff returns the wait after consecutive fetch failures: base, doubling per failure, capped at MaxFetchBackoff.
+//
+// Zero failures means no backoff, so healthy mirrors keep their normal cadence.
 func FetchBackoff(base time.Duration, failures int) time.Duration {
 	if failures <= 0 {
 		return 0
@@ -1163,12 +1110,10 @@ func mirrorConfigSettings(packThreads int) [][2]string {
 		// Keep fetched objects as packs
 		{"transfer.unpackLimit", "1"},
 		{"fetch.unpackLimit", "1"},
-		// Disable auto GC. gc.auto stops git gc; maintenance.auto stops the
-		// detached "git maintenance run --auto" that git 2.51+ fires after a
-		// fetch, whose geometric-repack task gc.auto does not gate. Left on, it
-		// repacks concurrently with our own repack and prune, and whichever
-		// process loses the race dies on the other's half-written temp pack.
-		// git maintenance register sets the same key for the same reason.
+		// Disable auto GC, including git 2.51+'s detached post-fetch maintenance that gc.auto does not gate.
+		//
+		// Left on, it repacks concurrently with our repack and prune, and the loser of
+		// the race dies on the other's half-written temp pack.
 		{"gc.auto", "0"},
 		{"maintenance.auto", "false"},
 		// Pack performance
@@ -1284,13 +1229,10 @@ func (r *Repository) FetchWithTimeout(ctx context.Context, timeout time.Duration
 	return err
 }
 
-// FetchCoalescing fetches from upstream, coalescing with a concurrent semaphore
-// holder rather than issuing a redundant network call. The attempted flag
-// reports whether this call ran a git fetch itself (true, whether or not it
-// succeeded) or piggy-backed on another holder's work (false), so a caller can
-// tell a failed fetch from a coalesce wait that timed out without ever
-// contacting upstream. Callers that need a guaranteed fetch should fall back to
-// FetchVerified only when attempted is false.
+// FetchCoalescing fetches from upstream, coalescing with a concurrent semaphore holder instead of fetching again.
+//
+// attempted reports whether this call ran git fetch itself, telling a failed fetch from a coalesce
+// wait that never reached upstream; fall back to FetchVerified only when it is false.
 func (r *Repository) FetchCoalescing(ctx context.Context) (attempted bool, err error) {
 	return r.fetchInternal(ctx, r.config.FetchTimeout, true, fetchCoalesceAny)
 }
@@ -1313,10 +1255,9 @@ func (r *Repository) FetchVerified(ctx context.Context) error {
 	return err
 }
 
-// FetchVerifiedIfAbsent waits for the fetch semaphore and runs a git fetch only
-// when oids are still missing. If a concurrent fetch already brought the objects
-// in while this call waited, or the wait itself was cut short, it returns
-// attempted=false without hitting upstream.
+// FetchVerifiedIfAbsent waits for the fetch semaphore and runs git fetch only if oids are still missing.
+//
+// It returns attempted=false without hitting upstream if a concurrent fetch brought them in or the wait was cut short.
 func (r *Repository) FetchVerifiedIfAbsent(ctx context.Context, oids []string) (attempted bool, err error) {
 	select {
 	case <-r.fetchSem:
@@ -1346,10 +1287,9 @@ const (
 	fetchCoalesceAny
 )
 
-// fetchInternal returns attempted=true when this call ran the git fetch itself,
-// whether or not the fetch succeeded, and attempted=false when it never reached
-// upstream: a coalescing caller piggy-backed on another semaphore holder, or the
-// context ended while waiting for the semaphore.
+// fetchInternal reports attempted=true when this call ran git fetch itself, successful or not.
+//
+// attempted=false means it never reached upstream: it coalesced with another holder or the wait was cancelled.
 func (r *Repository) fetchInternal(ctx context.Context, timeout time.Duration, enforceSpeedLimit bool, coalesce fetchCoalescing) (attempted bool, err error) {
 	lastFetch := r.LastFetch()
 	select {
@@ -1381,14 +1321,11 @@ func (r *Repository) fetchInternal(ctx context.Context, timeout time.Duration, e
 
 // executeFetch runs git fetch against upstream. The caller must hold fetchSem.
 func (r *Repository) executeFetch(ctx context.Context, enforceSpeedLimit bool) error {
-	// Marks the whole call, not just the subprocess. Kept separate from
-	// fetchSem, which non-fetch operations also hold.
+	// Marks the whole call; kept separate from fetchSem, which non-fetch operations also hold.
 	r.fetchActive.Store(true)
 	defer r.fetchActive.Store(false)
 
-	// Record the attempt before the network call so a failure or timeout still
-	// trips NeedsFetch's cooldown and serial requests do not each pay a full
-	// IncrementalFetchTimeout / FetchTimeout during an upstream outage.
+	// Recorded before the network call so a failure still trips NeedsFetch's cooldown during an upstream outage.
 	r.metaMu.Lock()
 	r.lastFetchAttempt = time.Now()
 	r.metaMu.Unlock()
@@ -1399,22 +1336,17 @@ func (r *Repository) executeFetch(ctx context.Context, enforceSpeedLimit bool) e
 		if err == nil {
 			break
 		}
-		// git aborted a transfer that stayed below the low-speed limit. A fresh
-		// connection can be routed over a faster link, so retry while the fetch
-		// deadline allows; the partial pack is discarded either way.
+		// A fresh connection can be routed over a faster link, so retry a low-speed abort while the deadline allows.
 		if enforceSpeedLimit && isLowSpeedAbort(output) && ctx.Err() == nil {
 			logging.FromContext(ctx).WarnContext(ctx, "Upstream fetch too slow, retrying on a new connection",
 				"upstream", r.upstreamURL, "attempt", attempt, "min_bytes_per_second", r.config.FetchLowSpeedLimit,
 				"window", r.config.FetchLowSpeedTime)
 			continue
 		}
-		// A fetch is the command whose deadline actually fires in production,
-		// and it is killed mid ref update: without this, one slow upstream
-		// leaves a packed-refs.lock or a loose ref lock that makes every later
-		// fetch fail to update the refs it just downloaded. Safe here because
-		// the caller holds fetchSem and prune holds it too, so no other writer
-		// in this process can own these locks; the out-of-process case is
-		// [Repository.clearStaleLocks]'s to refuse.
+		// A fetch killed mid ref update leaves ref locks that fail every later fetch.
+		//
+		// Safe because the caller and prune both hold fetchSem, so no other in-process writer owns
+		// these locks; [Repository.clearStaleLocks] refuses the out-of-process case.
 		r.clearStaleLocks(ctx, "fetch", r.refUpdateLockPaths())
 		r.recordFetchOutcome(false)
 		return errors.Wrapf(err, "git fetch: %s", string(output))
@@ -1423,9 +1355,7 @@ func (r *Repository) executeFetch(ctx context.Context, enforceSpeedLimit bool) e
 	r.recordFetchOutcome(true)
 	recordReceivedPacks(ctx, packsBefore, packFileSizes(r.path))
 	r.metaMu.Lock()
-	// Drop any cached ref-staleness verdict so the next check reopens instead of
-	// serving a stale "behind" result for the rest of the interval. This also
-	// clears a cached failure, since upstream is now known reachable.
+	// Drop any cached ref verdict, including a failure, since upstream is now known reachable and current.
 	r.invalidateRefCheckLocked()
 	r.metaMu.Unlock()
 	return nil
@@ -1460,17 +1390,13 @@ func (r *Repository) runFetch(ctx context.Context, enforceSpeedLimit bool) ([]by
 	return output, errors.WithStack(err)
 }
 
-// isLowSpeedAbort reports whether git's output shows curl aborting a transfer
-// that stayed below http.lowSpeedLimit for http.lowSpeedTime. curl reports it
-// as error 28, which it also uses for other timeouts, so the message that
-// names the low-speed check is what identifies it.
-func isLowSpeedAbort(output []byte) bool {
+// isLowSpeedAbort reports whether curl aborted a transfer below http.lowSpeedLimit.
+//
+// curl's error 28 also covers other timeouts, so only the message identifies the low-speed check.
+func isLowSpeedAbort(output []byte) bool { //nolint:privatedoc // explains why the message is matched
 	return bytes.Contains(output, []byte("Operation too slow"))
 }
 
-// recordFetchOutcome updates the fetch bookkeeping that drives background
-// backoff. Consecutive failures accumulate so BackgroundFetchBackoff can
-// lengthen the retry interval; success resets to the normal cadence.
 func (r *Repository) recordFetchOutcome(success bool) {
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
@@ -1483,21 +1409,10 @@ func (r *Repository) recordFetchOutcome(success bool) {
 	r.lastFetch = time.Now()
 }
 
-// EnsureRefsUpToDate checks whether the local mirror's refs match upstream.
-// If refs are stale it returns NeedsFetch=true so the caller can schedule a
-// background fetch via the job scheduler, rather than fetching synchronously
-// on the request path.
+// EnsureRefsUpToDate reports whether the mirror's branches matching prefixes (all if none) are behind upstream.
 //
-// Concurrent callers share one check: the first runs the ls-remote while later
-// callers wait on refCheckInFlight and reuse its outcome. Without this, a burst
-// of requests landing in the same window would each issue their own ls-remote
-// against upstream.
-//
-// prefixes limits the verdict to branches whose names start with one of them,
-// as a protocol v2 ls-refs request does with its ref-prefix lines; with none,
-// any branch behind upstream makes the mirror stale. Scoping matters for repos
-// whose branches move faster than a fetch completes: one client's ref can be
-// current while some other branch is always behind.
+// Concurrent callers share one ls-remote. Prefix scoping matters for repos whose branches move faster
+// than a fetch completes: one client's ref can be current while another branch is always behind.
 func (r *Repository) EnsureRefsUpToDate(ctx context.Context, prefixes ...string) (needsFetch bool, err error) {
 	r.metaMu.Lock()
 	if r.refCheckValid && time.Since(r.lastRefCheck) < r.config.RefCheckInterval {
@@ -1505,12 +1420,9 @@ func (r *Repository) EnsureRefsUpToDate(ctx context.Context, prefixes ...string)
 		r.metaMu.Unlock()
 		return stale, checkErr
 	}
-	// A failed check is cached for a short backoff window so that during an
-	// upstream outage serial requests do not each run their own ls-remote and wait
-	// out LsRemoteTimeout. The window is a fraction of RefCheckInterval so
-	// recovery is still noticed promptly, and it is keyed off the failure
-	// timestamp rather than refCheckValid so a check in flight is never mistaken
-	// for a completed one.
+	// A failed check is cached briefly so serial requests during an outage don't each wait out LsRemoteTimeout.
+	//
+	// Keyed off the failure timestamp, not refCheckValid, so a check in flight is never mistaken for a completed one.
 	if r.refCheckErr != nil && time.Since(r.refCheckErrAt) < r.refCheckFailureBackoff() {
 		checkErr := r.refCheckErr
 		r.metaMu.Unlock()
@@ -1529,10 +1441,7 @@ func (r *Repository) EnsureRefsUpToDate(ctx context.Context, prefixes ...string)
 		r.metaMu.Unlock()
 		return stale, checkErr
 	}
-	// Record the check time to rate-limit re-entry after a successful check, but
-	// do NOT set refCheckValid=true until the ls-remote succeeds. Otherwise
-	// concurrent callers read a cached "refs up to date" result while the check
-	// is still in flight and skip a fetch they needed.
+	// Don't set refCheckValid until ls-remote succeeds, or concurrent callers skip a fetch they needed.
 	r.lastRefCheck = time.Now()
 	r.refCheckInFlight = make(chan struct{})
 	inFlight := r.refCheckInFlight
@@ -1545,15 +1454,11 @@ func (r *Repository) EnsureRefsUpToDate(ctx context.Context, prefixes ...string)
 		r.metaMu.Unlock()
 	}()
 
-	// Detach from the caller's context so a disconnecting client cannot fail every
-	// waiter with a cancellation error. runRefCheck applies LsRemoteTimeout
-	// internally.
+	// Detached so a disconnecting client cannot fail every waiter; runRefCheck applies LsRemoteTimeout itself.
 	behind, err := r.runRefCheck(context.WithoutCancel(ctx))
 	return anyRefMatches(behind, prefixes), err
 }
 
-// anyRefMatches reports whether any of refs starts with one of prefixes, or
-// whether refs is non-empty when there are no prefixes.
 func anyRefMatches(refs, prefixes []string) bool {
 	if len(prefixes) == 0 {
 		return len(refs) > 0
@@ -1568,29 +1473,23 @@ func anyRefMatches(refs, prefixes []string) bool {
 	return false
 }
 
-// refCheckFailureBackoff is how long a failed ref check is cached before another
-// caller may retry it. It is a fraction of RefCheckInterval: long enough to
-// collapse a burst of serial requests during an upstream outage, short enough
-// that recovery is picked up quickly.
-func (r *Repository) refCheckFailureBackoff() time.Duration {
+// refCheckFailureBackoff is how long a failed ref check is cached before another caller may retry it.
+//
+// Long enough to collapse a burst of requests during an outage, short enough to notice recovery quickly.
+func (r *Repository) refCheckFailureBackoff() time.Duration { //nolint:privatedoc // explains the chosen fraction
 	return r.config.RefCheckInterval / 4
 }
 
-// invalidateRefCheckLocked drops any cached ref-check verdict, including a
-// cached failure, so the next check reopens. The caller must hold r.metaMu.
-func (r *Repository) invalidateRefCheckLocked() {
+// invalidateRefCheckLocked drops any cached ref-check verdict; the caller must hold r.metaMu.
+func (r *Repository) invalidateRefCheckLocked() { //nolint:privatedoc // documents a locking requirement
 	r.refCheckValid = false
 	r.refCheckErr = nil
 	r.refCheckErrAt = time.Time{}
 }
 
-// runRefCheck performs the ls-remote comparison for the caller that started the
-// check, records the outcome for callers waiting on it, and returns the branches
-// that are behind upstream.
+// runRefCheck runs the ls-remote comparison, records the outcome for waiting callers, and returns the branches behind.
 func (r *Repository) runRefCheck(ctx context.Context) ([]string, error) {
-	// Bound the whole check, not just the ls-remote: GetLocalRefs holds the
-	// repository read lock across a for-each-ref subprocess, so a hang there
-	// would otherwise wedge the refCheckInFlight singleflight slot forever.
+	// Bound the whole check: a hung for-each-ref under GetLocalRefs would otherwise wedge refCheckInFlight forever.
 	ctx, cancel := context.WithTimeout(ctx, r.config.LsRemoteTimeout)
 	defer cancel()
 
@@ -1600,8 +1499,8 @@ func (r *Repository) runRefCheck(ctx context.Context) ([]string, error) {
 
 	record := func(valid bool, behind []string, err error) {
 		r.metaMu.Lock()
-		// A fetch that landed while this check was in flight already invalidated
-		// the cache; do not overwrite that with a pre-fetch verdict.
+		// A fetch that landed mid-check already invalidated the cache; don't overwrite it with a pre-fetch verdict.
+
 		if r.lastFetch.After(lastFetchBefore) {
 			r.metaMu.Unlock()
 			return
@@ -1631,15 +1530,12 @@ func (r *Repository) runRefCheck(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
-	// Cache the result under RefCheckInterval so serial requests skip the
-	// ls-remote round trip; a successful fetch clears it so the next check
-	// reopens.
+	// Cached for RefCheckInterval so serial requests skip ls-remote; a successful fetch clears it.
 	behind := behindRefs(localRefs, upstreamRefs, isBranch)
 	record(true, behind, nil)
 	return behind, nil
 }
 
-// behindRefs returns the compared refs upstream has at a SHA the mirror does not, including refs the mirror lacks.
 func behindRefs(localRefs, upstreamRefs map[string]string, compared func(ref string) bool) []string {
 	var behind []string
 	for ref, upstreamSHA := range upstreamRefs {
@@ -1823,11 +1719,10 @@ func (r *Repository) missingCommitsLocked(ctx context.Context, commits []string)
 		if sha == "" {
 			continue
 		}
-		// Callers pass client-supplied strings here, so anything that is not an
-		// object name is reported missing without forking git: that both keeps
-		// arbitrary revisions (and revision syntax such as "HEAD^{/regex}" or
-		// ":/text") out of the argument list and denies a caller a free existence
-		// oracle over the whole revision namespace.
+		// Client-supplied non-object-names are reported missing without forking git.
+		//
+		// That keeps revision syntax such as "HEAD^{/regex}" out of the argument list and
+		// denies a caller a free existence oracle over the revision namespace.
 		if !objectNameRe.MatchString(sha) {
 			missing = append(missing, sha)
 			continue
@@ -1841,8 +1736,8 @@ func (r *Repository) missingCommitsLocked(ctx context.Context, commits []string)
 	return missing
 }
 
-// objectNameRe matches the object names git prints: 40 hex digits for SHA-1
-// repositories, 64 for SHA-256 ones.
+// objectNameRe matches the object names git prints: 40 hex digits for SHA-1 repositories, 64 for SHA-256.
+
 var objectNameRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func resolvedRefs(localRefs, expect map[string]string) map[string]string {
@@ -1940,92 +1835,10 @@ func (r *Repository) Repack(ctx context.Context) error {
 	return nil
 }
 
-// PruneUnreachable reclaims objects that no ref points at any more. Those are
-// what git fetch --prune leaves behind: it deletes the ref, which makes the
-// objects unreachable, but never removes the objects themselves.
+// PruneUnreachable reclaims objects no ref reaches, via a cruft repack, under the fetch exclusion.
 //
-// A plain git prune would reclaim nothing. Mirrors set transfer.unpackLimit=1
-// so fetched objects always land in a pack, and prune only deletes loose
-// objects; dropping a packed one takes a repack that leaves it out. That is why
-// this repacks rather than reusing the --geometric roll-up [Repository.Repack]
-// uses, which combines packs wholesale and so carries unreachable objects
-// forward indefinitely. The cost is that every pack is rewritten, making this
-// far more expensive than the geometric repack.
-//
-// git dates an object by when it was written, never by when it stopped being
-// reachable: a packed object inherits the mtime of the pack holding it. Handing
-// --expire that date directly cannot express a grace period, because a commit
-// written months ago and orphaned by a force-push a second later already reads
-// as ancient. Somebody has to record the missing timestamp.
-//
-// A cruft pack is the closest git gets. It is an ordinary pack plus a .mtimes
-// sidecar giving a per-object time, and once an object is in one that time is
-// preserved by every later cruft repack, so the clock keeps running across
-// prunes and --cruft-expiration deletes the object when the window elapses.
-//
-// The timestamp an object gets on the way in, though, is the mtime of the pack
-// it came out of. So prune-grace means time since the object was last packed,
-// not time since it stopped being reachable, and an object written long ago and
-// orphaned a second later is reclaimed by the first prune that sees it. That is
-// a deliberate limit, not an oversight, and it is what keeps this affordable:
-// the only way to make git record the timestamp we actually want is to loosen
-// every unreachable object so its mtime can be stamped, and a loose object is
-// zlib-compressed on its own with no delta against its neighbours. Measured on a
-// mirror whose whole history had just been orphaned, quarantining that way took
-// the object store from 108 KiB to 2564 KiB where the cruft pack held the same
-// objects in 144 KiB: a prune that grows the repository 23x instead of shrinking
-// it. A mirror carrying a few hundred thousand unreachable objects, which is
-// what upstream PR-branch churn produces, cannot pay that, and the objects the
-// shortfall applies to are not that churn -- those were fetched recently and so
-// sit in recent packs.
-//
-// What the window still buys is the thing that matters: upload-pack serves the
-// mirror without a lock (mirrors set uploadpack.allowAnySHA1InWant, so
-// unreachable objects are serveable), and an in-flight fetch measured in minutes
-// must not have an object deleted underneath it because a force-push landed. A
-// zero grace dates the cutoff at now and reclaims everything unreachable.
-//
-// git prune still runs. Nothing here loosens objects any more, but a mirror
-// pruned by an earlier build is still carrying the loose set that build made,
-// with the quarantine stamps it wrote, and only git prune will clear it.
-//
-// Packing refs is the last thing git gc does that still applies here. Nothing
-// else in cachew ever does it, so loose refs accumulate one file per ref until
-// some unrelated fetch happens to rewrite packed-refs. Reflogs, the other thing
-// gc expires, do not exist in these mirrors: they are bare and never set
-// core.logAllRefUpdates, so no reflog can pin an unreachable object.
-//
-// Not every call expires. A repack that applies --cruft-expiration has to read
-// and rewrite every existing cruft pack to do it, so its cost tracks the whole
-// unreachable set rather than the churn since the last prune, and on a mirror
-// carrying hundreds of thousands of unreachable objects that is the dominant
-// cost of the job. Where max-cruft-size-mb and prune-expire-interval are both
-// set, most calls therefore run a repack that only combines the cruft packs
-// below that size and deletes nothing, and the expiring repack runs once per
-// prune-expire-interval. Deletion is late by up to that interval as a result,
-// which is the tradeoff both settings document. Neither set means every call
-// expires, which is what a deployment that has not opted in keeps getting.
-//
-// Holds the fetch exclusion throughout, because a fetch writes objects before
-// it writes the refs that make them reachable, and a prune overlapping that
-// window would see those objects as garbage. A prune therefore blocks fetches
-// and snapshots on the repository until it finishes, which is why
-// prune-interval is meant to be much longer than fetch-interval.
-//
-// Returns the bytes the prune returned to the volume. Both measurements are
-// taken under the exclusion, so a concurrent fetch cannot grow the mirror
-// between them and hide the reclamation. It is a walk of the mirror directory
-// because the object count git reports says nothing about the bytes those
-// objects occupied. Best-effort: a failed walk costs the number, not the prune.
-//
-// It is a net delta of the whole directory, so it can legitimately come back
-// NEGATIVE: the same repack writes a multi-pack-index and its bitmap, and on a
-// mirror that has never had them the pair is tens of kilobytes of new files
-// that can exceed what the prune actually reclaimed. Observed on a real mirror
-// set as 16 of 55 first prunes reporting a small negative. It is a first-prune
-// artifact — later prunes rewrite those files rather than create them — and the
-// caller drops non-positive values rather than adding them to the reclaimed
-// counter, so a negative here understates reclamation but never corrupts it.
+// Grace counts from when an object was last packed, not orphaned; that keeps it cheap, and still protects in-flight serves.
+// Returns bytes freed as a net directory delta, which can be slightly negative on a first prune that adds a MIDX.
 func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 	var reclaimed int64
 	err := r.WithFetchExclusion(ctx, func() error {
@@ -2034,19 +1847,16 @@ func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 			before = 0
 		}
 
-		// One budget for every command: the repack dominates, and the rest have
-		// nothing to do if it did not finish.
+		// One budget for every command: the repack dominates, and the rest are moot if it did not finish.
 		pruneCtx, cancel := context.WithTimeout(ctx, r.config.PruneTimeout)
 		defer cancel()
 
-		// Measured after the wait for the exclusion, so the window is grace
-		// from when the prune runs rather than from when it was queued.
+		// Measured after waiting for the exclusion, so grace runs from when the prune runs, not when it queued.
 		cutoff := time.Now().Add(-max(r.config.PruneGrace, 0)).Format(time.RFC3339)
 
-		// The loose prune and packRefs below stay on every tick either way:
-		// they cost the same whichever repack ran, and holding the deletion of
-		// loose objects back to the expiring cadence would buy nothing.
-		// The fetch exclusion is held and repack shares this queue, so every temp pack is stale.
+		// Every temp pack is stale: the fetch exclusion is held and repack shares this queue.
+		//
+		// The loose prune and packRefs below run every tick; they cost the same whichever repack ran.
 		if err := r.removeStaleTempPacks(time.Now()); err != nil {
 			return err
 		}
@@ -2066,9 +1876,7 @@ func (r *Repository) PruneUnreachable(ctx context.Context) (int64, error) {
 		if err := r.packRefs(pruneCtx); err != nil {
 			return err
 		}
-		// Inside the same exclusion that just deleted the objects: the graph has
-		// to be rebuilt after the objects go, and doing it here leaves no window
-		// where a concurrent read can see the graph naming what the prune removed.
+		// Rebuilt inside the same exclusion so no read sees a graph naming objects the prune just removed.
 		if err := r.rewriteCommitGraphLocked(pruneCtx); err != nil {
 			return err
 		}
@@ -2124,45 +1932,25 @@ func (r *Repository) removeStaleTempPacks(cutoff time.Time) error {
 	return nil
 }
 
-// RewriteCommitGraph rewrites the mirror's commit-graph from the commits still
-// reachable from refs, which drops any commit whose object a prune has since
-// deleted.
+// RewriteCommitGraph rebuilds the commit-graph from reachable commits, dropping ones a prune deleted.
 //
-// A commit-graph is a separate index that names commits by OID without holding
-// them. Prune deletes unreachable objects, so a commit-graph written before the
-// prune keeps naming commits that no longer exist, and any later read that
-// consults it fails with "Could not read <oid>" / "unable to parse commit
-// <oid>". The mirror enables core.commitGraph, so it is the index rather than
-// the object store that has to be rebuilt. --reachable is what makes this a
-// repair: the rewritten graph covers only the object set prune left behind, so
-// the dangling entries disappear.
-//
-// Not a full gc: repacking and re-expiring the object store is the prune job's
-// work, and this only has to make the index agree with it.
-//
-// Runs under the fetch exclusion because it renames commit-graph-chain and its
-// graph files, which a concurrent fetch may be writing.
+// A stale graph names pruned commits and makes reads fail with "Could not read <oid>".
+// Runs under the fetch exclusion because a concurrent fetch may be writing the graph files.
 func (r *Repository) RewriteCommitGraph(ctx context.Context) error {
 	return r.WithFetchExclusion(ctx, func() error {
 		return r.rewriteCommitGraphLocked(ctx)
 	})
 }
 
-// rewriteCommitGraphLocked rewrites the commit-graph. The caller must already
-// hold the fetch exclusion.
-func (r *Repository) rewriteCommitGraphLocked(ctx context.Context) error {
+// rewriteCommitGraphLocked rewrites the commit-graph; the caller must hold the fetch exclusion.
+func (r *Repository) rewriteCommitGraphLocked(ctx context.Context) error { //nolint:privatedoc // documents a locking requirement
 	return r.runGit(ctx, "commit-graph", "write", "--reachable", "--split=replace")
 }
 
-// cruftExpireDue reports whether this prune is the one that expires unreachable
-// objects, rather than only rolling the small cruft packs together.
+// cruftExpireDue reports whether this prune expires unreachable objects rather than only combining cruft packs.
 //
-// True unless the deployment has opted into the split by setting both knobs.
-// prune-expire-interval alone cannot buy anything: the combining repack saves
-// work only by leaving cruft packs that have reached a size alone, and
-// max-cruft-size-mb is what sets that size. A repository that has never expired
-// in this process is due, so a restart cannot indefinitely postpone deletion.
-func (r *Repository) cruftExpireDue() bool {
+// Only both max-cruft-size-mb and prune-expire-interval enable the split; a repo not yet expired here is due.
+func (r *Repository) cruftExpireDue() bool { //nolint:privatedoc // explains why both settings are required
 	if r.config.MaxCruftSizeMB <= 0 || r.config.PruneExpireInterval <= 0 {
 		return true
 	}
@@ -2171,29 +1959,11 @@ func (r *Repository) cruftExpireDue() bool {
 	return time.Since(r.lastCruftExpireAt) >= r.config.PruneExpireInterval
 }
 
-// pruneRepackArgs builds the repack that moves unreachable objects into a cruft
-// pack, and, when expire is set, deletes the ones that sat there past the grace
-// window.
+// pruneRepackArgs builds a cruft repack that, when expire is set, deletes objects past the grace window.
 //
-// --cruft already implies -a for the reachable objects, and git rejects it
-// alongside -A outright. Either way the unreachable objects reachable only from
-// the packs being rewritten end up in a cruft pack rather than loose.
-//
-// The two branches exist because git will not do both jobs at once.
-// --combine-cruft-below-size is what lets a repack leave a mature cruft pack on
-// disk instead of reading and rewriting it, and git takes that path only when
-// no expiration was asked for (builtin/repack.c consults it under
-// cruft_expiration being unset). An expiring repack therefore rewrites every
-// existing cruft pack however large the unreachable set has grown, which is the
-// cost prune-expire-interval exists to pay less often.
-//
-// When expiring, maxCruftSizeMB caps the size of each cruft pack the run writes
-// and nothing else: git implements it as --max-pack-size for the cruft
-// pack-objects. When combining, it is instead the threshold at or above which
-// an existing cruft pack is left alone, and the caller only takes this branch
-// when it is positive, since combining below zero bytes would rewrite nothing
-// and combining below every size would rewrite everything.
-func pruneRepackArgs(cutoff string, maxCruftSizeMB int, expire bool) []string {
+// git only leaves mature cruft packs alone (--combine-cruft-below-size) when not expiring, so the two can't combine.
+// maxCruftSizeMB caps written cruft packs when expiring, and is the leave-alone threshold when combining.
+func pruneRepackArgs(cutoff string, maxCruftSizeMB int, expire bool) []string { //nolint:privatedoc // explains git repack constraints
 	if !expire {
 		return []string{
 			"-d", "--cruft",
@@ -2208,32 +1978,11 @@ func pruneRepackArgs(cutoff string, maxCruftSizeMB int, expire bool) []string {
 	return args
 }
 
-// clearStaleLocks removes the lock files a git command would have removed
-// itself had it not been killed, and reports which ones it took.
+// clearStaleLocks removes locks a SIGKILLed git command left behind, since git never breaks a stale lock itself.
 //
-// Every git subprocess in this package is started in its own process group and
-// cancelled with SIGKILL, so a deadline or a cancelled context takes the
-// process out before it can run the atexit handler that releases its locks.
-// Git never breaks a stale lock on its own: it retries for a bounded time
-// (core.packedRefsTimeout is 1s, core.filesRefLockTimeout 100ms) and then
-// fails. One killed command would therefore make every later command that
-// needs the same lock fail forever, which for a mirror means fetches that can
-// no longer update refs, or repacks that can no longer rebuild the multi-pack
-// index.
-//
-// Safe only because the caller passes the locks its own command takes, and
-// only runs while it holds the exclusion that keeps another writer off them:
-// fetchSem serialises fetches, and prune holds it across the whole sequence.
-// It is not a sweep of the repository.
-//
-// That reasoning covers this process only, so config.Maintenance disables the
-// cleanup outright: it registers the mirror with the scheduled git maintenance
-// on the host, whose pack-refs, prefetch and incremental-repack tasks take
-// exactly these locks from another process and at a time no exclusion here can
-// constrain. A lock held by a live process is indistinguishable from one left
-// by a dead one, and unlinking a live one corrupts the run that owns it, which
-// is worse than the stalled ref updates this repairs.
-func (r *Repository) clearStaleLocks(ctx context.Context, command string, lockPaths []string) {
+// Safe only for locks the caller's own command takes while holding the exclusion; skipped with config.Maintenance,
+// because host git maintenance takes the same locks from another process and a live lock looks like a dead one.
+func (r *Repository) clearStaleLocks(ctx context.Context, command string, lockPaths []string) { //nolint:privatedoc // explains when removing locks is safe
 	if r.config.Maintenance {
 		logging.FromContext(ctx).WarnContext(ctx,
 			"Left any stale git locks in place because scheduled maintenance may hold them",
@@ -2249,17 +1998,13 @@ func (r *Repository) clearStaleLocks(ctx context.Context, command string, lockPa
 	}
 }
 
-// refUpdateLockPaths lists the locks a command that writes refs can be killed
-// holding: the packed-refs lock, the FETCH_HEAD lock, and one per loose ref
-// that was mid-update. Existence is not checked, because [clearStaleLocks]
-// ignores the ones that are not there.
-func (r *Repository) refUpdateLockPaths() []string {
+// refUpdateLockPaths lists locks a killed ref-writing command can leave; [clearStaleLocks] ignores missing ones.
+func (r *Repository) refUpdateLockPaths() []string { //nolint:privatedoc // explains why existence is not checked
 	paths := []string{
 		filepath.Join(r.path, "packed-refs.lock"),
 		filepath.Join(r.path, "FETCH_HEAD.lock"),
 	}
-	// Loose ref locks are named after the ref, so they have to be found rather
-	// than listed. A failed walk costs the cleanup, not the caller's error.
+	// Loose ref locks are named after the ref, so they must be found; a failed walk costs only the cleanup.
 	refsDir := filepath.Join(r.path, "refs")
 	_ = filepath.WalkDir(refsDir, func(path string, d fs.DirEntry, err error) error { //nolint:errcheck // best-effort: an unreadable refs dir just means no loose locks to clear
 		if err != nil {
@@ -2273,9 +2018,8 @@ func (r *Repository) refUpdateLockPaths() []string {
 	return paths
 }
 
-// runGit invokes git in the mirror, in its own process group so a cancelled
-// context kills any child it spawned rather than leaving it holding a lock.
-func (r *Repository) runGit(ctx context.Context, args ...string) error {
+// runGit runs git in its own process group so cancellation kills any child that could hold a lock.
+func (r *Repository) runGit(ctx context.Context, args ...string) error { //nolint:privatedoc // explains the process group
 	// #nosec G204 - r.path is controlled by us, as are the caller's arguments
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.path}, args...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -2288,9 +2032,9 @@ func (r *Repository) runGit(ctx context.Context, args ...string) error {
 	return nil
 }
 
-// dirSizeBytes sums the apparent size of every regular file under root.
-// Entries that vanish under the walk are skipped: a prune deletes files while
-// it runs, and those bytes really are gone.
+// dirSizeBytes sums regular file sizes under root.
+//
+// Entries vanishing mid-walk are skipped: a prune deletes files while it runs, and those bytes are gone.
 func dirSizeBytes(root string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
@@ -2312,18 +2056,16 @@ func dirSizeBytes(root string) (int64, error) {
 	return total, nil
 }
 
-// runRepack invokes git repack with the given arguments, cleaning up the
-// multi-pack-index lock if the process is killed.
+// runRepack runs git repack, clearing the multi-pack-index lock if the process is killed.
 func (r *Repository) runRepack(ctx context.Context, repackArgs ...string) error {
 	threads := r.config.RepackThreads
 	if threads <= 0 {
 		threads = r.config.PackThreads
 	}
 
-	// Override pack settings for repack to bound memory usage. The repo-level
-	// config uses high values (512m deltaCacheSize, 1g windowMemory) tuned for
-	// serving performance with many threads. Repack is a background task that
-	// can afford to be slower in exchange for bounded memory.
+	// Bound repack memory below the serving-tuned repo config (512m deltaCacheSize, 1g windowMemory).
+	//
+	// Repack is background work and can trade speed for bounded memory.
 	args := append([]string{
 		"-C", r.path,
 		"-c", "pack.threads=" + strconv.Itoa(threads),
@@ -2340,10 +2082,9 @@ func (r *Repository) runRepack(ctx context.Context, repackArgs ...string) error 
 	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		// A stale multi-pack-index.lock blocks all future repacks, causing pack
-		// fragmentation that eventually degrades snapshot serving performance.
-		// Only this lock: Repack runs without the fetch exclusion, so a fetch
-		// may be updating refs alongside it and its ref locks are live.
+		// A stale multi-pack-index.lock blocks every future repack.
+		//
+		// Only this lock: repack runs without the fetch exclusion, so a fetch's ref locks may be live.
 		r.clearStaleLocks(ctx, "repack", []string{
 			filepath.Join(r.path, "objects", "pack", "multi-pack-index.lock"),
 		})
@@ -2352,15 +2093,10 @@ func (r *Repository) runRepack(ctx context.Context, repackArgs ...string) error 
 	return nil
 }
 
-// packRefs folds loose refs into packed-refs, cleaning up the locks it holds if
-// the process is killed.
+// packRefs folds loose refs into packed-refs, clearing its locks if killed so ref packing never wedges.
 //
-// A killed pack-refs cannot remove the packed-refs.lock it holds, and a stale
-// lock makes every later ref packing fail, so loose refs would accumulate with
-// nothing able to fold them away again. --prune also locks each loose ref it
-// deletes, so those are cleared too. Callers run under the fetch exclusion,
-// which is what makes taking them safe.
-func (r *Repository) packRefs(ctx context.Context) error {
+// Callers hold the fetch exclusion, which is what makes clearing the ref locks safe.
+func (r *Repository) packRefs(ctx context.Context) error { //nolint:privatedoc // documents a locking requirement
 	if err := r.runGit(ctx, "pack-refs", "--all", "--prune"); err != nil {
 		r.clearStaleLocks(ctx, "pack-refs", r.refUpdateLockPaths())
 		return err
@@ -2396,9 +2132,7 @@ func (r *Repository) HasCommit(ctx context.Context, ref string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	// ref may originate from a request, so --end-of-options keeps it in revision
-	// position no matter what it starts with.
-	// #nosec G204 - r.path is ours and ref cannot be read as an option
+	// #nosec G204 - r.path is ours, and --end-of-options stops a request-supplied ref being read as an option
 	cmd := exec.CommandContext(ctx, "git", "-C", r.path, "cat-file", "-e", "--end-of-options", ref)
 	err := cmd.Run()
 	return err == nil

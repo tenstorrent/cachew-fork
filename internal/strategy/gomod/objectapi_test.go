@@ -21,10 +21,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/gomod"
 )
 
-// probeCounter separates the two kinds of request the authorizer makes. The
-// anonymous ref advertisement is the one a cached visibility verdict avoids;
-// the credentialed one is the per-client decision, which is deliberately never
-// cached and so must recur on every request.
+// probeCounter separates the two kinds of request the authorizer makes.
+//
+// A cached visibility verdict avoids the anonymous ref advertisement; the credentialed per-client probe is
+// deliberately never cached and so must recur on every request.
 type probeCounter struct {
 	inner http.RoundTripper
 
@@ -52,11 +52,10 @@ func (p *probeCounter) counts() (anonymous, credentialed int) {
 	return p.anonymous, p.credentialed
 }
 
-// mountGomodObjectAPI mounts the module proxy and the object API over one root
-// cache, the way cachewd does, so that requests can address the module proxy's
-// cached objects directly through the object API. The two Authorizers are
-// supplied separately so a test can mount them the way cachewd does — one
-// instance for both — or deliberately not, to show what that costs.
+// mountGomodObjectAPI mounts the module proxy and the object API over one root cache, the way cachewd does.
+//
+// The two Authorizers are separate parameters so a test can share one instance, as cachewd does, or deliberately
+// not, to show what that costs.
 func mountGomodObjectAPI(
 	t *testing.T,
 	config gomod.Config,
@@ -109,11 +108,10 @@ func objectPath(namespace, name string) string {
 	return "/api/v1/object/" + namespace + "/" + key.String()
 }
 
-// TestPrivateModuleObjectReadsAreAuthorized covers the other way into the module
-// proxy's cache: the object API namespaces by a name the caller supplies, so
-// naming the module proxy's namespace addresses its objects without passing
-// through its handlers. Keys are the unsalted hash of a guessable module path,
-// so this is reachable by anyone who can name a private module and version.
+// TestPrivateModuleObjectReadsAreAuthorized covers reaching the module proxy's cache through the object API.
+//
+// Naming the gomod namespace bypasses the module proxy's handlers, and keys are the unsalted hash of a guessable
+// module path, so anyone who can name a private module and version could reach it.
 func TestPrivateModuleObjectReadsAreAuthorized(t *testing.T) {
 	config := gomod.Config{
 		Proxy:        "https://proxy.golang.org",
@@ -130,9 +128,9 @@ func TestPrivateModuleObjectReadsAreAuthorized(t *testing.T) {
 		return server, root
 	}
 
-	// Denials report absence rather than refusal: keys are the unsalted hash of a
-	// guessable module path, so a distinguishable refusal would tell an anonymous
-	// client which private module versions this deployment has cached.
+	// Denials report absence rather than refusal.
+	//
+	// Keys are guessable, so a distinguishable refusal would tell anonymous clients which private versions are cached.
 	t.Run("AnonymousIsReportedAbsent", func(t *testing.T) {
 		server, _ := warm(t)
 		for _, name := range []string{
@@ -161,9 +159,9 @@ func TestPrivateModuleObjectReadsAreAuthorized(t *testing.T) {
 		assert.True(t, zipContainsPrivateSource(t, body))
 	})
 
-	// Namespaces are byte-exact in every backend's metadata but collate to one
-	// directory on a case-insensitive filesystem, so a differently cased spelling
-	// must not become an unauthorized view of the same objects.
+	// A differently cased namespace must not become an unauthorized view of the same objects.
+	//
+	// Namespaces are byte-exact in backend metadata but collate to one directory on a case-insensitive filesystem.
 	t.Run("CaseVariantNamespaceIsNotAWayIn", func(t *testing.T) {
 		server, _ := warm(t)
 		for _, namespace := range []string{"GOMOD", "GoMod"} {
@@ -184,9 +182,9 @@ func TestPrivateModuleObjectReadsAreAuthorized(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	})
 
-	// Objects predating this metadata, or written by anything that does not record
-	// it, may well be private module source, so they are reported as absent
-	// rather than served — the same way the git namespace fails closed.
+	// Objects without this metadata may be private module source, so they fail closed as absent.
+	//
+	// This matches how the git namespace fails closed.
 	t.Run("UnattributableObjectsAreNotServed", func(t *testing.T) {
 		server, root := newGomodObjectAPI(t, config)
 		name := privateModule + "/@v/v2.0.0.zip"
@@ -208,8 +206,7 @@ func TestPrivateModuleObjectReadsAreAuthorized(t *testing.T) {
 		assert.Equal(t, "module public", string(body))
 	})
 
-	// The claim is only trustworthy because it reproduces the key, so a private
-	// object relabelled as some public module's must not be served.
+	// The claim is trusted only because it reproduces the key, so a private object relabelled as public must not be served.
 	t.Run("RelabelledObjectsAreNotServed", func(t *testing.T) {
 		server, root := newGomodObjectAPI(t, config)
 		public := gomodobject.New("cachew.invalid/other/public/@v/v1.0.0.zip", false)
@@ -230,11 +227,9 @@ func writeObject(t *testing.T, c cache.Cache, key cache.Key, headers http.Header
 	assert.NoError(t, w.Close())
 }
 
-// TestVisibilityVerdictIsSharedBetweenEntryPoints proves the module proxy and
-// the object API reach their decisions about a private repository through one
-// verdict cache. Both authorize the same repository by the same means, so
-// whichever entry point probes upstream first, the other must reuse that answer
-// instead of paying for — and storing — its own.
+// TestVisibilityVerdictIsSharedBetweenEntryPoints proves the module proxy and object API share one verdict cache.
+//
+// Whichever entry point probes upstream first, the other must reuse that answer instead of paying for and storing its own.
 func TestVisibilityVerdictIsSharedBetweenEntryPoints(t *testing.T) {
 	config := gomod.Config{
 		Proxy:        "https://proxy.golang.org",
@@ -266,8 +261,7 @@ func TestVisibilityVerdictIsSharedBetweenEntryPoints(t *testing.T) {
 	t.Run("ObjectAPIProbesFirst", func(t *testing.T) {
 		authz := repoauthz.NewAuthorizer(nil, 0)
 		server, root, probes := mountGomodObjectAPI(t, config, authz, authz)
-		// Seeded directly so the object API is the first path to authorize this
-		// repository, which a request through the module proxy would otherwise be.
+		// Seeded directly so the object API, not the module proxy, is the first path to authorize this repository.
 		object := gomodobject.New(modName, true)
 		writeObject(t, root.Namespace(gomodobject.Namespace), object.Key, object.Headers(), modContent)
 
@@ -286,8 +280,7 @@ func TestVisibilityVerdictIsSharedBetweenEntryPoints(t *testing.T) {
 		assert.Equal(t, 2, credentialed, "the per-client decision must not be cached")
 	})
 
-	// The counts above only mean something if separate Authorizers would produce
-	// different ones, which is exactly what cachewd used to wire up.
+	// The counts above only mean something if separate Authorizers, as cachewd used to wire up, differ.
 	t.Run("SeparateAuthorizersProbeOncePerEntryPoint", func(t *testing.T) {
 		server, _, probes := mountGomodObjectAPI(t, config,
 			repoauthz.NewAuthorizer(nil, 0), repoauthz.NewAuthorizer(nil, 0))
@@ -301,8 +294,7 @@ func TestVisibilityVerdictIsSharedBetweenEntryPoints(t *testing.T) {
 		assert.Equal(t, 2, anonymous)
 	})
 
-	// A denial learned through one entry point must be reused as a denial by the
-	// other, rather than the second path treating the repository as public.
+	// A denial learned through one entry point must be reused by the other, not treated as public.
 	t.Run("DenialsAreSharedToo", func(t *testing.T) {
 		authz := repoauthz.NewAuthorizer(nil, 0)
 		server, _, probes := mountGomodObjectAPI(t, config, authz, authz)

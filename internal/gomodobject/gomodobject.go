@@ -1,11 +1,7 @@
-// Package gomodobject derives the cache keys and object metadata for the
-// module files the gomod strategy caches on behalf of an upstream repository.
+// Package gomodobject derives cache keys and metadata for the gomod strategy's cached module files.
 //
-// It lives outside internal/strategy/gomod for the same reason
-// internal/gitobject lives outside internal/strategy/git: the generic object API
-// in internal/strategy must recover the repository a cached object belongs to in
-// order to authorize reads of it, and internal/strategy/gomod imports
-// internal/strategy, so the dependency cannot run the other way.
+// It lives outside internal/strategy/gomod because internal/strategy needs it to authorize
+// object reads, and internal/strategy/gomod imports internal/strategy.
 package gomodobject
 
 import (
@@ -19,30 +15,23 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 )
 
-// Namespace is the cache namespace the gomod strategy's objects live in. It is
-// the strategy's registered name, which is what the strategy registry
-// namespaces a strategy's cache by.
+// Namespace is the gomod strategy's cache namespace: its registered name, which the registry namespaces by.
 const Namespace = "gomod"
 
 const (
-	// NameHeader is object metadata carrying the module proxy path an object was
-	// cached for, e.g. "example.com/mod/@v/v1.0.0.zip".
+	// NameHeader is object metadata carrying the module proxy path, e.g. "example.com/mod/@v/v1.0.0.zip".
 	NameHeader = "X-Cachew-Gomod-Name"
-	// PrivateHeader is object metadata recording whether that module was
-	// resolved from a private repository, and so whether reads of the object
-	// need authorizing.
+	// PrivateHeader is object metadata recording whether the module is private, so reads need authorizing.
 	PrivateHeader = "X-Cachew-Gomod-Private"
 )
 
 // MetadataHeaders are the object metadata headers this package owns.
 var MetadataHeaders = []string{NameHeader, PrivateHeader} //nolint:gochecknoglobals
 
-// An Object is the cache key of one cached module file paired with the metadata
-// recording the module it belongs to.
+// An Object is a cached module file's cache key paired with metadata recording its module.
 //
-// Key and metadata are produced together so a caller cannot write a module file
-// without also recording its module, which is what makes authorizing reads of
-// that object possible at all.
+// Key and metadata are produced together so no module file is written without the module
+// that authorizing reads of it depends on.
 type Object struct {
 	// Key is the object's cache key.
 	Key cache.Key
@@ -52,14 +41,12 @@ type Object struct {
 	Private bool
 }
 
-// New is the object holding the module proxy path name, cached from a private
-// repository or not.
+// New is the object holding the module proxy path name, cached from a private repository or not.
 func New(name string, private bool) Object {
 	return Object{Key: cache.NewKey(name), Name: name, Private: private}
 }
 
-// Headers returns the object metadata recording this object's module, merged
-// over any headers the caller supplies.
+// Headers returns the metadata recording this object's module, merged over any caller headers.
 func (o Object) Headers(base ...http.Header) http.Header {
 	headers := http.Header{}
 	for _, h := range base {
@@ -70,20 +57,10 @@ func (o Object) Headers(base ...http.Header) http.Header {
 	return headers
 }
 
-// Module returns the module path a cached object belongs to, whether that module
-// resolves to a private repository, and whether any of that could be
-// established at all.
+// Module returns a cached object's module path, whether it is private, and whether that is known.
 //
-// The recorded claim is self-authenticating in the same way internal/gitobject's
-// is: keys are the unsalted hash of the module proxy path, so recomputing the
-// key from the metadata proves the metadata describes this particular object. A
-// client cannot relabel a private module's zip as some public module's to escape
-// authorization, because the relabelled object would no longer be stored at the
-// key its metadata implies — and it cannot flip Private on an object it did not
-// write, because rewriting the metadata means rewriting the content too.
-//
-// Objects whose metadata is absent or does not reproduce their key have no
-// recoverable module, and callers must fail closed on them rather than guess.
+// Keys hash the proxy path, so metadata that reproduces the key cannot relabel a private module or
+// flip Private without rewriting the content. Otherwise ok is false and callers must fail closed.
 func Module(key cache.Key, headers http.Header) (modulePath string, private, ok bool) {
 	name := headers.Get(NameHeader)
 	rawPrivate := headers.Get(PrivateHeader)
@@ -93,14 +70,12 @@ func Module(key cache.Key, headers http.Header) (modulePath string, private, ok 
 	if cache.NewKey(name) != key {
 		return "", false, false
 	}
-	// Anything but an explicit "false" is treated as private: the alternative is
-	// serving an unreadable claim's object to anyone.
+	// An unparseable claim is treated as private rather than serving its object to anyone.
 	private, err := strconv.ParseBool(rawPrivate)
 	if err != nil {
 		private = true
 	}
-	// The module path is everything before the first "/@", which is the split
-	// the module proxy itself makes when building these paths.
+	// The module proxy itself splits paths at the first "/@".
 	escaped, _, found := strings.Cut(name, "/@")
 	if !found || escaped == "" {
 		return "", private, false
@@ -113,8 +88,8 @@ func Module(key cache.Key, headers http.Header) (modulePath string, private, ok 
 }
 
 // GitURL is the single derivation of the repository a module path names.
-// Authorization and content resolution share it so that the repository
-// authorized against is always the repository served.
+//
+// Authorization and content resolution share it so the repository authorized is the one served.
 func GitURL(modulePath string) string {
 	return "https://" + modulePath
 }

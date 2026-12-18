@@ -10,9 +10,9 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// Reads bump the LRU stamp, but not on every hit. A hot key would otherwise
-// open a bbolt write transaction per read, the cost the halfway expiry guard
-// exists to avoid.
+// Reads bump the LRU stamp, but not on every hit.
+//
+// A hot key would otherwise open a bbolt write transaction per read, the cost the halfway expiry guard exists to avoid.
 func TestDiskRecordReadThrottlesAccessWrites(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
 
@@ -35,15 +35,13 @@ func TestDiskRecordReadThrottlesAccessWrites(t *testing.T) {
 	written, err := d.db.getEntry(d.namespace, key)
 	assert.NoError(t, err)
 
-	// Well inside the window and nowhere near halfway through the TTL, so there
-	// is nothing worth writing.
+	// Well inside the window and nowhere near halfway through the TTL, so there is nothing worth writing.
 	assert.NoError(t, d.recordRead(ctx, key, written, written.lastAccessedAt.Add(time.Second)))
 	unchanged, err := d.db.getEntry(d.namespace, key)
 	assert.NoError(t, err)
 	assert.Equal(t, written.lastAccessedAt, unchanged.lastAccessedAt, "a read inside the window rewrote the stamp")
 
-	// Past the window the stamp must move, or eviction ranks a key that is still
-	// in demand as idle.
+	// Past the window the stamp must move, or eviction ranks a key that is still in demand as idle.
 	stale := written.lastAccessedAt.Add(2 * time.Minute)
 	assert.NoError(t, d.recordRead(ctx, key, written, stale))
 	bumped, err := d.db.getEntry(d.namespace, key)
@@ -77,18 +75,15 @@ func TestDiskOverwriteDoesNotExtendExpiry(t *testing.T) {
 	}
 
 	first := write("v1")
-	// A later write with the same TTL computes a later expiry, which must be
-	// discarded in favour of the one already recorded.
+	// A later write with the same TTL computes a later expiry, which must be discarded in favour of the recorded one.
 	time.Sleep(10 * time.Millisecond)
 	second := write("v2")
 	assert.Equal(t, first.expiresAt, second.expiresAt, "an overwrite extended the entry's TTL")
 
-	// The base TTL still tracks what the entry was written with, so a read can
-	// still slide expiry forward by it.
+	// The base TTL still tracks the write, so a read can still slide expiry forward by it.
 	assert.Equal(t, time.Hour, second.baseTTL)
 
-	// The access stamp is not an expiry and must still move, or eviction ranks a
-	// freshly written entry as the coldest thing in the cache.
+	// The access stamp must still move, or eviction ranks a freshly written entry as the coldest in the cache.
 	assert.True(t, second.lastAccessedAt.After(first.lastAccessedAt))
 }
 
@@ -121,9 +116,9 @@ func TestDiskMetaDBSetKeepsTheEarlierExpiry(t *testing.T) {
 	assert.Equal(t, 90*time.Minute, meta.baseTTL, "the base TTL should follow the write")
 	assert.Equal(t, "2", meta.headers.Get("A"), "headers should follow the write")
 
-	// Symmetrically, an expiry EARLIER than the recorded one is accepted: the
-	// rule is that a write never lengthens an entry's life, not that expiry is
-	// frozen.
+	// An EARLIER expiry is accepted.
+	//
+	// The rule is that a write never lengthens an entry's life, not that expiry is frozen.
 	earliest := now.Add(5 * time.Minute)
 	assert.NoError(t, d.db.set(key, d.namespace, earliest, later, 5*time.Minute, nil))
 	shortened, err := d.db.getEntry(d.namespace, key)
@@ -167,8 +162,9 @@ func TestDiskOverwriteOfExpiredEntryGetsFreshTTL(t *testing.T) {
 		"rewriting a lapsed entry must not inherit its dead expiry")
 }
 
-// A throttled read skips the write but must not be lost. Eviction can run at
-// any moment, so the access must survive until it is persisted.
+// A throttled read skips the write but must not be lost.
+//
+// Eviction can run at any moment, so the access must survive until it is persisted.
 func TestDiskThrottledReadStillRanksAsRecent(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
 
@@ -196,8 +192,7 @@ func TestDiskThrottledReadStillRanksAsRecent(t *testing.T) {
 	assert.NoError(t, d.recordRead(ctx, key, written, throttled))
 	assert.Equal(t, throttled, d.lastAccess(d.namespace, key, written.lastAccessedAt))
 
-	// Once the stamp is persisted the in-memory entry adds nothing, and keeping
-	// it would grow the map for the life of the process.
+	// Once persisted, keeping the in-memory entry would grow the map for the life of the process.
 	assert.NoError(t, d.recordRead(ctx, key, written, written.lastAccessedAt.Add(2*time.Minute)))
 	persisted, err := d.db.getEntry(d.namespace, key)
 	assert.NoError(t, err)
@@ -205,8 +200,7 @@ func TestDiskThrottledReadStillRanksAsRecent(t *testing.T) {
 	assert.False(t, held, "the overlay entry outlived the write that made it redundant")
 	assert.Equal(t, persisted.lastAccessedAt, d.lastAccess(d.namespace, key, persisted.lastAccessedAt))
 
-	// A throttled read later than this one is not covered by the stamp just
-	// written, so it must survive the persist.
+	// A later throttled read is not covered by the stamp just written, so it must survive the persist.
 	newer := persisted.lastAccessedAt.Add(time.Hour)
 	d.recentAccess.Store(evictEntryKey{d.namespace, key}, newer)
 	assert.NoError(t, d.recordRead(ctx, key, persisted, persisted.lastAccessedAt.Add(2*time.Minute)))
@@ -222,6 +216,7 @@ func TestDiskThrottledReadStillRanksAsRecent(t *testing.T) {
 }
 
 // Reads hold only a shared lock, so two readers of one key race to renew it.
+//
 // Whoever writes second must not put back an earlier expiry or access time.
 func TestDiskRecordAccessOnlyMovesForward(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
@@ -250,8 +245,7 @@ func TestDiskRecordAccessOnlyMovesForward(t *testing.T) {
 	renewed, err := d.db.getEntry(d.namespace, key)
 	assert.NoError(t, err)
 
-	// The losing reader: it loaded the same metadata and computed its renewal
-	// from the older stamps.
+	// The losing reader loaded the same metadata and computed its renewal from the older stamps.
 	assert.NoError(t, d.db.recordAccess(d.namespace, key, written.expiresAt, written.lastAccessedAt))
 	after, err := d.db.getEntry(d.namespace, key)
 	assert.NoError(t, err)

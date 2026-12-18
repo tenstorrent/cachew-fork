@@ -11,40 +11,30 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// Incremental pull-through outcome values, recorded on the
-// incrementalServeTotal counter. local_hit means all wants were already in the
-// mirror and fetched means a git fetch brought them in. Every other outcome
-// forwards the request upstream.
+// Incremental pull-through outcome values, recorded on the incrementalServeTotal counter.
+//
+// local_hit and fetched are served locally; every other outcome forwards the request upstream.
 const (
 	incrementalLocalHit            = "local_hit"
 	incrementalFetched             = "fetched"
 	incrementalFallbackFetchFailed = "fallback_fetch_failed"
 	incrementalFallbackMissing     = "fallback_missing"
-	// fallback_local_error covers failures of the local missing-object check
-	// itself (cat-file errors, dead contexts) so they are not mistaken for
-	// upstream fetch failures in metrics.
+	// fallback_local_error is a local missing-object check failure, kept apart from upstream fetch failures.
 	incrementalFallbackLocalError = "fallback_local_error"
-	// client_gone means the request context was cancelled before the incremental
-	// fetch path could complete; it is not an upstream fetch failure.
+	// client_gone means the request was cancelled before the fetch path completed; not an upstream failure.
 	incrementalClientGone = "client_gone"
-	// client_gone_after_fetch means the client disconnected after the coalescing
-	// fetch attempt, which may have succeeded and left the mirror up to date.
+	// client_gone_after_fetch means the client left after a fetch that may have updated the mirror.
 	incrementalClientGoneAfterFetch = "client_gone_after_fetch"
-	// fallback_not_our_ref means incremental cleared the wants but the local
-	// backend still reported "not our ref"/"unknown ref", so the request needed a
-	// full upstream passthrough. A separate outcome keeps those passthroughs out
-	// of the local_hit/fetched success counts.
+	// fallback_not_our_ref means wants were cleared but the backend still said "not our ref", forcing passthrough.
+	//
+	// Separate so those passthroughs stay out of the local_hit/fetched success counts.
 	incrementalFallbackNotOurRef = "fallback_not_our_ref"
-	// fallback_stale_commit_graph means the mirror's commit-graph indexed commits
-	// the object store no longer had, so the request could only be served after a
-	// graph rewrite or by falling back upstream. Kept apart from the other
-	// fallbacks because it is a mirror-integrity fault rather than an upstream
-	// condition, and its rate is what says whether the repair is keeping up.
+	// fallback_stale_commit_graph means the commit-graph indexed commits missing from the object store.
+	//
+	// Separate because it is a mirror-integrity fault, and its rate shows whether the repair is keeping up.
 	incrementalFallbackStaleCommitGraph = "fallback_stale_commit_graph"
 )
 
-// classifyMissingErr maps a MissingObjects failure to an incremental outcome: a
-// dead request context is client_gone, anything else is a local check failure.
 func classifyMissingErr(ctx context.Context, err error, wrapMsg string) (string, error) {
 	if ctx.Err() != nil {
 		return incrementalClientGone, errors.Wrap(ctx.Err(), wrapMsg)
@@ -52,20 +42,15 @@ func classifyMissingErr(ctx context.Context, err error, wrapMsg string) (string,
 	return incrementalFallbackLocalError, errors.Wrap(err, wrapMsg)
 }
 
-// isUploadPackPost reports whether the request is an upload-pack POST, the only
-// request shape the incremental path considers, so it is also the denominator
-// for the incrementalEligibleTotal counter.
-func isUploadPackPost(r *http.Request, pathValue string) bool {
+// isUploadPackPost is also the denominator for the incrementalEligibleTotal counter.
+func isUploadPackPost(r *http.Request, pathValue string) bool { //nolint:privatedoc // ties the predicate to a metric
 	return r.Method == http.MethodPost && strings.HasSuffix(pathValue, "/git-upload-pack")
 }
 
-// incrementalParse extracts the want OIDs from a buffered upload-pack POST body,
-// plus whether the body carries protocol v2 want-ref lines. Empty wants means
-// the request skips the incremental path (not a fetch, v2 ls-refs, no wants,
-// parse failure), because the existing serve path is the safe default. wantRefs
-// is reported separately because a want-ref body asks the mirror to resolve ref
-// names, which the caller must not trust unless the mirror's refs are known
-// fresh.
+// incrementalParse extracts want OIDs and whether the body has v2 want-ref lines from an upload-pack POST.
+//
+// Empty wants skip the incremental path, as the normal serve path is the safe default. wantRefs ask the mirror to
+// resolve ref names, which callers must not trust unless the mirror's refs are known fresh.
 func incrementalParse(r *http.Request, pathValue string, body []byte) (wants []string, wantRefs bool) {
 	if !isUploadPackPost(r, pathValue) {
 		return nil, false
@@ -75,8 +60,7 @@ func incrementalParse(r *http.Request, pathValue string, body []byte) (wants []s
 	if err != nil {
 		logger := logging.FromContext(r.Context())
 		if errors.Is(err, errBodyTooLarge) {
-			// This is a well-formed fetch we declined, not a malformed body, so
-			// log it loudly enough to notice if real clients trip the limit.
+			// A well-formed fetch we declined, so warn loudly enough to notice if real clients trip the limit.
 			logger.WarnContext(r.Context(), "Skipping incremental path: upload-pack body exceeds parse limit",
 				"parse_limit", uploadPackParseLimit, "body_bytes", len(body), "path", pathValue)
 			return nil, false
@@ -90,26 +74,10 @@ func incrementalParse(r *http.Request, pathValue string, body []byte) (wants []s
 	return req.Wants, req.WantRefs
 }
 
-// ensureWantsAvailable makes sure the mirror contains every wanted object,
-// fetching from upstream if needed. Git negotiation means only the missing delta
-// crosses the network.
+// ensureWantsAvailable makes sure the mirror contains every wanted object, fetching the delta if needed.
 //
-// Fetch amplification is bounded by the same RefCheckInterval cooldown that
-// freshenMirror uses, not by reasoning about ref namespaces: the staleness check
-// compares only refs/heads/*, so a "fresh" result says nothing about a want
-// reachable solely from refs/pull/* or refs/tags/*.
-//
-// The fetch is detached from the request context with WithoutCancel so a client
-// disconnect cannot kill an in-flight delta transfer; the mirror still converges
-// under IncrementalFetchTimeout. The request context is checked after each fetch
-// attempt so a disconnect reports client_gone_after_fetch rather than a fetch or
-// local-check failure. MissingObjects re-checks use the request context while it
-// is still live, since they are local and fast.
-//
-// The caller must forward to upstream on any non-nil error or on
-// incrementalFallbackMissing, which means the want is still absent: either
-// upstream does not have it or the fetch cooldown blocked the attempt. Any other
-// outcome may be served locally.
+// Callers must forward upstream on error or incrementalFallbackMissing. Amplification is bounded by the
+// RefCheckInterval cooldown, since freshness covers only refs/heads/* and says nothing about refs/pull or tags.
 func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repository, wants []string) (string, error) {
 	missing, err := repo.MissingObjects(ctx, wants)
 	if err != nil {
@@ -118,35 +86,23 @@ func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repo
 	if len(missing) == 0 {
 		return incrementalLocalHit, nil
 	}
-	// Cooldown alone is not enough. A recently-completed fetch means retrying
-	// would amplify traffic, but an in-flight fetch should be coalesced onto
-	// below, not skipped past.
+	// Skip within the cooldown to avoid amplifying traffic, but coalesce onto an in-flight fetch rather than skip it.
 	if !repo.NeedsFetch(s.cloneManager.Config().RefCheckInterval) && !repo.FetchInFlight() {
 		return incrementalFallbackMissing, nil
 	}
 
-	// Detach from the request context so a client disconnect leaves the delta
-	// fetch running to completion under IncrementalFetchTimeout.
+	// Detached so a client disconnect leaves the delta fetch running under IncrementalFetchTimeout.
 	base := context.WithoutCancel(ctx)
 	hctx, cancel := context.WithTimeout(base, s.config.IncrementalFetchTimeout)
 	defer cancel()
-	// Give the coalescing attempt half the budget so the verified attempt still
-	// has room if the first call only waited on a holder that did not fetch.
+	// Half the budget, so the verified attempt has room if the holder we waited on did not fetch.
 	fctx, fcancel := context.WithTimeout(hctx, s.config.IncrementalFetchTimeout/2)
 	defer fcancel()
 
-	// First attempt: coalesces with any in-flight background fetch, so concurrent
-	// requests do not each issue a network call for the same delta. The coalesce
-	// wait spans the whole fctx budget on purpose: the semaphore serializes
-	// fetches anyway, so giving up early cannot start the verified fetch sooner,
-	// it would only turn would-be local serves into upstream fallbacks.
+	// First attempt coalesces with any in-flight fetch, waiting the whole fctx since fetches serialize anyway.
 	//
-	// lastFetchBefore lets a caller that only coalesced (fetched=false) still
-	// recognize a real fetch that finished while it waited: fetchSem has capacity
-	// 1, so one holder runs at a time, and LastFetch advances only on a
-	// successful fetch. Without it, every coalescing waiter on an unresolvable
-	// want ran its own guaranteed fetch below, amplifying upstream traffic
-	// instead of trusting the fetch it just waited on.
+	// lastFetchBefore lets a waiter (fetched=false) see that a real fetch finished while it waited, so waiters on an
+	// unresolvable want don't each run their own guaranteed fetch below.
 	lastFetchBefore := repo.LastFetch()
 	fetched, err := s.doFetchReporting(fctx, repo)
 	if err != nil {
@@ -156,16 +112,12 @@ func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repo
 		fetched = true
 	}
 
-	// The coalesce wait runs under WithoutCancel, so a client disconnect does not
-	// abort it. Classify that case before MissingObjects, which would otherwise
-	// report fallback_local_error for a dead request context.
+	// The wait ignores client disconnects, so classify one here before MissingObjects reports fallback_local_error.
 	if err := ctx.Err(); err != nil {
 		return incrementalClientGoneAfterFetch, errors.Wrap(err, "client gone after incremental fetch")
 	}
 
-	// The re-check runs under the request context, not fctx: a coalesce wait may
-	// have consumed most of the fetch budget, and cat-file is local and fast, so
-	// a near-dead fctx would only produce spurious failures.
+	// Re-check under the request context; the wait may have exhausted fctx, and cat-file is local and fast.
 	missing, err = repo.MissingObjects(ctx, wants)
 	if err != nil {
 		return classifyMissingErr(ctx, err, "re-check missing objects after fetch")
@@ -174,23 +126,17 @@ func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repo
 		return incrementalFetched, nil
 	}
 
-	// The want is still missing. If this call ran a git fetch, upstream does not
-	// have the object (force-pushed away, say), so a verified retry would only
-	// amplify upstream traffic. A guaranteed fetch is worth it only when we
-	// coalesced onto another semaphore holder that may not have fetched at all,
-	// such as a snapshot tar operation.
+	// If this call fetched, upstream lacks the object and a retry would only amplify traffic.
+	//
+	// A guaranteed fetch is worth it only after coalescing onto a holder that may not have fetched, like a snapshot.
 	if fetched {
 		return incrementalFallbackMissing, nil
 	}
 
-	// Second attempt: wait for the semaphore and fetch only if wants are still
-	// missing. A peer may have delivered them while this call waited.
+	// Second attempt fetches only if wants are still missing, as a peer may have delivered them.
 	//
-	// Re-check the cooldown first. Coalescing onto a fetch that failed also
-	// reports fetched=false, so during an upstream outage every waiter would
-	// otherwise fall through to its own full fetch attempt, serializing them all
-	// behind the semaphore instead of honouring the cooldown the failed attempt
-	// just stamped.
+	// Re-check the cooldown first: coalescing onto a failed fetch also reports fetched=false, so in an outage every
+	// waiter would otherwise serialize its own fetch behind the semaphore.
 	if !repo.NeedsFetch(s.cloneManager.Config().RefCheckInterval) {
 		return incrementalFallbackMissing, nil
 	}
@@ -198,15 +144,12 @@ func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repo
 		return incrementalFallbackFetchFailed, errors.Wrap(err, "verified fetch for incremental pull-through")
 	}
 
-	// The verified attempt is detached too, so classify a disconnect here rather
-	// than letting the re-check below report client_gone and queue a forced fetch
-	// the mirror does not need.
+	// Classify a disconnect here, or the re-check reports client_gone and queues an unneeded forced fetch.
 	if err := ctx.Err(); err != nil {
 		return incrementalClientGoneAfterFetch, errors.Wrap(err, "client gone after verified incremental fetch")
 	}
 
-	// Same rationale as the first re-check: use the request context, not the
-	// possibly-exhausted fetch budget.
+	// As above, use the request context rather than the possibly-exhausted fetch budget.
 	missing, err = repo.MissingObjects(ctx, wants)
 	if err != nil {
 		return classifyMissingErr(ctx, err, "re-check missing objects after verified fetch")
@@ -218,14 +161,11 @@ func (s *Strategy) ensureWantsAvailable(ctx context.Context, repo *gitclone.Repo
 	return incrementalFetched, nil
 }
 
-// incrementalOutcomeAfterServe reclassifies an incremental outcome once the
-// local serve's result is known. Empty means incremental did not run.
+// incrementalOutcomeAfterServe reclassifies an outcome once the local serve's result is known.
 //
-// A commit-graph rewrite fetches nothing, so when it lets the mirror serve, the
-// original outcome still says how the wants became available. After "not our
-// ref" only a fetch makes the mirror serve. A request that still ends upstream
-// must not count as a local_hit or fetched success.
-func incrementalOutcomeAfterServe(outcome string, fallback backendFallback, served bool) string {
+// A commit-graph rewrite fetches nothing, so the original outcome stands; after "not our ref" only a fetch serves.
+// A request that still ends upstream must not count as a local_hit or fetched success.
+func incrementalOutcomeAfterServe(outcome string, fallback backendFallback, served bool) string { //nolint:privatedoc // explains the reclassification rules
 	switch {
 	case outcome == "":
 		return ""

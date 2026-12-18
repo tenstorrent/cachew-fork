@@ -22,10 +22,9 @@ func testPruneConfig(grace time.Duration) Config {
 	return cfg
 }
 
-// orphanUpstreamHistory force-pushes an unrelated history over the upstream's
-// current branch and fetches it into the mirror, leaving the mirror's previous
-// HEAD in the object store with nothing pointing at it. This is the shape that
-// upstream branch deletion and force-push produce in production.
+// orphanUpstreamHistory force-pushes unrelated history upstream and fetches it, orphaning the mirror's old HEAD.
+//
+// This is the shape that upstream branch deletion and force-push produce in production.
 func orphanUpstreamHistory(t *testing.T, repo *Repository, upstreamPath string) string {
 	t.Helper()
 	workPath := filepath.Join(filepath.Dir(upstreamPath), "work")
@@ -49,11 +48,8 @@ func orphanUpstreamHistory(t *testing.T, repo *Repository, upstreamPath string) 
 	return orphaned
 }
 
-// requireGitAtLeast skips the test when the git on PATH is older than the given
-// version. The container image and CI both ship a current git; a developer
-// machine or a distribution with a long support window may not, and a test that
-// exercises a flag their git has never heard of tells them nothing.
-func requireGitAtLeast(t *testing.T, major, minor int) {
+// requireGitAtLeast skips rather than fails because developer machines may lack the flags the image's git has.
+func requireGitAtLeast(t *testing.T, major, minor int) { //nolint:privatedoc // explains why it skips
 	t.Helper()
 	out, err := exec.Command("git", "--version").Output()
 	assert.NoError(t, err)
@@ -198,8 +194,7 @@ func TestPruneUnreachableDeletesOnceQuarantineElapses(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	repo, upstreamPath := newClonedTestRepo(t, testPruneConfig(24*time.Hour))
 
-	// Deliberately not backdating the packs: the object has to start inside its
-	// grace window for the second prune to be what reclaims it.
+	// Not backdated: the object must start inside its grace window so the second prune is what reclaims it.
 	orphaned := orphanUpstreamHistory(t, repo, upstreamPath)
 
 	_, err := repo.PruneUnreachable(ctx)
@@ -329,9 +324,9 @@ func TestPruneUnreachableCombinesUntilTheExpireIntervalElapses(t *testing.T) {
 	backdate(t, packFiles(t, repo.path), time.Now().Add(-90*24*time.Hour))
 	orphaned := orphanUpstreamHistory(t, repo, upstreamPath)
 
-	// The object is past its grace window from the outset, so only the cadence
-	// decides whether it survives. Without this the first prune would expire it:
-	// a repository that has never expired in this process is due.
+	// The object is already past grace, so only the cadence decides whether it survives.
+	//
+	// Without this the first prune would expire it: a repository never expired in this process is due.
 	repo.lastCruftExpireAt = time.Now()
 
 	_, err := repo.PruneUnreachable(ctx)
@@ -391,8 +386,7 @@ func TestPruneUnreachableClearsLooseSetLeftByAnEarlierBuild(t *testing.T) {
 	repo, upstreamPath := newClonedTestRepo(t, testPruneConfig(24*time.Hour))
 	orphaned := orphanUpstreamHistory(t, repo, upstreamPath)
 
-	// What the earlier build left behind: the unreachable object loose, stamped
-	// with the moment it was quarantined, now well past the grace window.
+	// What the earlier build left: the unreachable object loose, stamped at quarantine, now well past grace.
 	out, err := exec.Command("git", "-C", repo.path, "repack", "-A", "-d").CombinedOutput() //nolint:gosec // test-owned temp paths
 	assert.NoError(t, err, string(out))
 	assert.True(t, looseObjectCount(t, repo.path) > 0, "the earlier build's prune loosened the unreachable object")
@@ -439,8 +433,7 @@ func TestPruneUnreachableWaitsForFetchExclusion(t *testing.T) {
 	}()
 	<-acquired
 
-	// Cancelling while the holder still owns the semaphore is how we observe
-	// that the prune waited rather than running alongside it.
+	// Cancelling while the holder owns the semaphore shows the prune waited rather than running alongside it.
 	blockedCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
 	_, err := repo.PruneUnreachable(blockedCtx)
@@ -449,8 +442,7 @@ func TestPruneUnreachableWaitsForFetchExclusion(t *testing.T) {
 	close(release)
 	assert.NoError(t, <-holderDone)
 
-	// Once released, the same prune succeeds, so the failure above was the
-	// exclusion and not a broken repack invocation.
+	// Once released the same prune succeeds, so the failure above was the exclusion, not a broken repack.
 	_, err = repo.PruneUnreachable(ctx)
 	assert.NoError(t, err)
 }
@@ -459,9 +451,9 @@ func TestFetchClearsRefLocksLeftByAKilledFetch(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	repo, upstreamPath := newClonedTestRepo(t, testPruneConfig(0))
 
-	// The shape a killed fetch leaves: git is SIGKILLed on the deadline, so the
-	// locks it held are still on disk with no process behind them, and every
-	// later ref update fails against them until someone removes them.
+	// The shape a killed fetch leaves: locks on disk with no process behind them.
+	//
+	// Git is SIGKILLed on the deadline, and every later ref update fails against them until they are removed.
 	packedRefsLock := filepath.Join(repo.path, "packed-refs.lock")
 	assert.NoError(t, os.WriteFile(packedRefsLock, nil, 0o600))
 	fetchHeadLock := filepath.Join(repo.path, "FETCH_HEAD.lock")
@@ -483,10 +475,9 @@ func TestFetchClearsRefLocksLeftByAKilledFetch(t *testing.T) {
 func TestFetchLeavesRefLocksAloneWhenMaintenanceIsEnabled(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	repo, upstreamPath := newClonedTestRepo(t, testPruneConfig(0))
-	// Set after the clone so the test does not register the temp repo with the
-	// host's git maintenance. Scheduled maintenance runs pack-refs and prefetch
-	// out of process, so a lock may belong to a live run rather than a killed
-	// one.
+	// Set after the clone so the test does not register the temp repo with the host's git maintenance.
+	//
+	// Scheduled maintenance runs pack-refs and prefetch out of process, so a lock may belong to a live run.
 	repo.config.Maintenance = true
 
 	packedRefsLock := filepath.Join(repo.path, "packed-refs.lock")

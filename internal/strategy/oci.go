@@ -228,7 +228,7 @@ func (o *OCI) parseRequest(path string) (ociRequest, error) { //nolint:privatedo
 //
 // Docker learns how to authenticate only from this response, so without a challenge it never sends the credentials
 // a private pull needs. A client with none carries on anonymously, which public pulls need nothing more than.
-func (o *OCI) ping(w http.ResponseWriter, r *http.Request) {
+func (o *OCI) ping(w http.ResponseWriter, r *http.Request) { //nolint:privatedoc // explains why the challenge is needed
 	if !o.disableAuthz && r.Header.Get("Authorization") == "" {
 		w.Header().Set("WWW-Authenticate", ociChallenge)
 		writeOCIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
@@ -306,7 +306,7 @@ func (o *OCI) blobKey(r *http.Request) string { //nolint:privatedoc // security 
 }
 
 // metadata records the repository an object came from, so the object API can authorize reads of it.
-func (o *OCI) metadata(r *http.Request) http.Header {
+func (o *OCI) metadata(r *http.Request) http.Header { //nolint:privatedoc // explains why the target is recorded
 	return http.Header{OCITargetHeader: {ociTarget(o.upstream, ociRequestFrom(r.Context()).repository)}}
 }
 

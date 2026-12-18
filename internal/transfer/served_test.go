@@ -15,7 +15,6 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
 
-// sums returns the value of each int64 sum series of name, keyed by its label value.
 func sums(t *testing.T, reader *sdkmetric.ManualReader, name, label string) map[string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics

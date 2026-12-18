@@ -79,9 +79,6 @@ func newGitMetrics(ctx context.Context, config Config, logger *slog.Logger) *git
 	return m
 }
 
-// registerPackThreadBudget publishes the pack-thread-budget's size and current
-// use, so saturation shows as in_use pinned at the budget with waiters queued.
-// It returns b, and registers nothing when the budget is disabled.
 func registerPackThreadBudget(b *packThreadBudget) *packThreadBudget {
 	if b == nil {
 		return nil
@@ -96,8 +93,6 @@ func registerPackThreadBudget(b *packThreadBudget) *packThreadBudget {
 	return b
 }
 
-// recordPackThreadWait records how long an upload-pack request waited for pack
-// threads.
 func (m *gitMetrics) recordPackThreadWait(ctx context.Context, acquired bool, wait time.Duration) {
 	m.packThreadWait.Record(ctx, wait.Seconds(), metric.WithAttributes(attribute.Bool("acquired", acquired)))
 }
@@ -112,10 +107,8 @@ func registerAuthzDisabled(meter metric.Meter, check string, disabled bool) {
 		v, attribute.String("check", check))
 }
 
-// recordAuthzCheck records the outcome and cost of a per-request client
-// authorization check. Outcome "public" means the repository is served
-// anonymously by upstream so no client check was needed.
-func (m *gitMetrics) recordAuthzCheck(ctx context.Context, repo, outcome string, duration time.Duration) {
+// Outcome "public" means upstream serves the repository anonymously, so no client check was needed.
+func (m *gitMetrics) recordAuthzCheck(ctx context.Context, repo, outcome string, duration time.Duration) { //nolint:privatedoc // defines the "public" outcome
 	attrs := metric.WithAttributes(
 		attribute.String("repository", repo),
 		attribute.String("outcome", outcome),
@@ -124,8 +117,6 @@ func (m *gitMetrics) recordAuthzCheck(ctx context.Context, repo, outcome string,
 	m.authzCheckDuration.Record(ctx, duration.Seconds(), attrs)
 }
 
-// recordBackgroundFetchSkip records a background fetch that was not run.
-// Reason is one of "requires_auth", "backoff", "probe_error".
 func (m *gitMetrics) recordBackgroundFetchSkip(ctx context.Context, repo, reason string) {
 	m.backgroundFetchSkips.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("repository", repo),
@@ -133,11 +124,8 @@ func (m *gitMetrics) recordBackgroundFetchSkip(ctx context.Context, repo, reason
 	))
 }
 
-// recordPruneReclaimed records the bytes a prune returned to the volume. A
-// prune that ran while the mirror grew for another reason can measure negative,
-// which is dropped rather than recorded as a reclaim of zero, so the counter
-// only ever reflects real reclamation.
-func (m *gitMetrics) recordPruneReclaimed(ctx context.Context, repo string, bytes int64) {
+// A prune that ran while the mirror grew can measure negative; it is dropped so the counter reflects real reclamation.
+func (m *gitMetrics) recordPruneReclaimed(ctx context.Context, repo string, bytes int64) { //nolint:privatedoc // explains dropping negatives
 	if bytes <= 0 {
 		return
 	}
@@ -152,11 +140,8 @@ const (
 	statusError   = "error"
 )
 
-// recordOperation records the duration and outcome of a git operation (clone,
-// fetch, repack, snapshot). trigger is "background" for scheduled-job work and
-// "incremental" for fetches issued on the request path by incremental
-// pull-through, so the fetch SLO can separate the two.
-func (m *gitMetrics) recordOperation(ctx context.Context, operation, status, trigger string, duration time.Duration) {
+// trigger is "background" for scheduled jobs or "incremental" for request-path fetches, so the fetch SLO can split them.
+func (m *gitMetrics) recordOperation(ctx context.Context, operation, status, trigger string, duration time.Duration) { //nolint:privatedoc // explains the trigger label
 	attrs := metric.WithAttributes(
 		attribute.String("operation", operation),
 		attribute.String("status", status),
@@ -270,37 +255,26 @@ func (m *gitMetrics) recordLFSPhaseBytes(ctx context.Context, repo, phase string
 	))
 }
 
-// recordIncrementalServe records an incremental pull-through upload-pack serve event.
-// Outcome is one of: "local_hit", "fetched", "fallback_fetch_failed",
-// "fallback_missing", "fallback_local_error", "client_gone",
-// "client_gone_after_fetch", "fallback_not_our_ref". It is called once the serve
-// outcome is known, so a local serve that ended in an upstream passthrough is not
-// counted as a hit.
-func (m *gitMetrics) recordIncrementalServe(ctx context.Context, outcome, repo string) {
+// recordIncrementalServe is called once the outcome is known, so a local serve that fell back upstream is not a hit.
+func (m *gitMetrics) recordIncrementalServe(ctx context.Context, outcome, repo string) { //nolint:privatedoc // documents when it must be called
 	m.incrementalServeTotal.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("outcome", outcome),
 		attribute.String("repository", repo),
 	))
 }
 
-// recordIncrementalEligible records an upload-pack POST that reached the incremental
-// pull-through decision point. Engaged is true when wants were extracted, so
-// the incremental path applies; false when the request bypassed it (ls-refs,
-// want-ref, no wants, parse failure). Recorded even when the feature is
-// config-disabled, so the ratio shows how much traffic would take the path
-// independently of the kill switch.
-func (m *gitMetrics) recordIncrementalEligible(ctx context.Context, engaged bool, repo string) {
+// Engaged means wants were extracted so the incremental path applies.
+//
+// Recorded even when the feature is disabled, so the ratio shows eligible traffic independent of the kill switch.
+func (m *gitMetrics) recordIncrementalEligible(ctx context.Context, engaged bool, repo string) { //nolint:privatedoc // explains recording while disabled
 	m.incrementalEligibleTotal.Add(ctx, 1, metric.WithAttributes(
 		attribute.Bool("engaged", engaged),
 		attribute.String("repository", repo),
 	))
 }
 
-// recordIncrementalFetchDuration records how long the incremental pull-through
-// path took, from upload-pack handler entry through making the wanted objects
-// available. Recorded for every outcome, so local_hit gives the baseline for the
-// no-fetch-needed case.
-func (m *gitMetrics) recordIncrementalFetchDuration(ctx context.Context, outcome, repo string, duration time.Duration) {
+// Recorded for every outcome, from handler entry until wants are available, so local_hit gives the no-fetch baseline.
+func (m *gitMetrics) recordIncrementalFetchDuration(ctx context.Context, outcome, repo string, duration time.Duration) { //nolint:privatedoc // explains recording every outcome
 	m.incrementalFetchDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(
 		attribute.String("outcome", outcome),
 		attribute.String("repository", repo),

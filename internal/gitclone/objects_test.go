@@ -11,8 +11,7 @@ import (
 	"github.com/alecthomas/assert/v2"
 )
 
-// newTestRepo creates a bare mirror-style git repository with one commit and
-// returns a Repository pointing at it, along with the HEAD commit SHA.
+// newTestRepo creates a bare mirror-style repository with one commit, returning it and the HEAD SHA.
 func newTestRepo(t *testing.T) (*Repository, string) {
 	t.Helper()
 	tmpDir := t.TempDir()

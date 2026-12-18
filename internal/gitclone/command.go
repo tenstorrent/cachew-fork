@@ -30,8 +30,9 @@ func (r *Repository) GitCommand(ctx context.Context, args ...string) (*exec.Cmd,
 		return nil, errors.Wrap(err, "get insteadOf disable args")
 	}
 
-	// Cache operations do not need hooks, and enforcing this at execution prevents restored hook files from running.
-	// Authorization is decided about the named upstream, so git must not be redirected to fetch from another.
+	// Disable hooks and redirects for every cache git command.
+	//
+	// Hooks: restored hook files must never run. Redirects: authorization is decided about the named upstream.
 	allArgs := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "http.followRedirects=false"}
 	if len(configArgs) > 0 {
 		allArgs = append(allArgs, configArgs...)

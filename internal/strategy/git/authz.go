@@ -16,23 +16,13 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 )
 
-// authorizeServe decides whether the request may be served, and writes the
-// denial response itself when it may not.
+// authorizeServe decides whether the request may be served, writing the denial response when not.
 //
-// cachew mirrors repositories with its own service credentials, so anything in
-// a warm mirror would otherwise be readable by any client that can reach the
-// endpoint. For repositories that upstream refuses to serve anonymously, this
-// re-validates the specific client against the specific repository on every
-// request, using only the credentials the client itself supplied. Public
-// repositories skip the check entirely so the common case pays nothing.
-//
-// The per-request decision is intentionally NOT cached: a cache would reopen
-// the same confused-deputy hole for the lifetime of its entries.
+// Mirrors are filled with cachew's credentials, so private repositories re-check the client's own credentials
+// upstream on every request. Not cached: a cache would reopen the confused-deputy hole for its lifetime.
 func (s *Strategy) authorizeServe(w http.ResponseWriter, r *http.Request, host, pathValue string) bool {
 	repoPath, gated := repoPathForRequest(r, pathValue)
-	// Deliberately ahead of the DisableUpstreamAuthz escape hatch: that switch
-	// turns off checking the client's credentials, not checking that the target
-	// names the mirror it will be served from.
+	// Ahead of DisableUpstreamAuthz, which skips credential checks, not checking the target names its mirror.
 	if gated && s.denyNonCanonicalRepoPath(w, r, host, repoPath, pathValue) {
 		return false
 	}
@@ -79,13 +69,10 @@ func (s *Strategy) authorizeServe(w http.ResponseWriter, r *http.Request, host, 
 	return true
 }
 
-// denyNonCanonicalRepoPath reports whether a gated request's repository path
-// fails to name the mirror it would be served from, writing the denial response
-// when it does. Reported as an invalid target, not an internal error: every
-// input that reaches this failing has a residual ".git" (or similar) that
-// validateRepoTarget's segment checks don't catch, which is a property of the
-// request, not a runtime failure.
-func (s *Strategy) denyNonCanonicalRepoPath(w http.ResponseWriter, r *http.Request, host, repoPath, pathValue string) bool {
+// denyNonCanonicalRepoPath denies a gated request whose repository path does not name its mirror.
+//
+// Reported as an invalid target, not an internal error: failures are residual ".git"-style request properties.
+func (s *Strategy) denyNonCanonicalRepoPath(w http.ResponseWriter, r *http.Request, host, repoPath, pathValue string) bool { //nolint:privatedoc // explains the outcome choice
 	err := validateCanonicalRepoPath(host, repoPath)
 	if err == nil {
 		return false
@@ -98,22 +85,10 @@ func (s *Strategy) denyNonCanonicalRepoPath(w http.ResponseWriter, r *http.Reque
 	return true
 }
 
-// validateRepoTarget rejects request targets that could resolve to a different
-// repository than the one authorization is checked against.
+// validateRepoTarget rejects targets that could resolve to a different repository than the one authorized.
 //
-// The upstream URL is assembled by concatenating the client-controlled {host}
-// and {path...} wildcards, but the mirror directory is derived from that URL
-// with filepath.Join. The two disagree about "..": url.Parse keeps it in the
-// path while Join collapses it into the host component. Go's ServeMux passes
-// %2f through inside a single-segment wildcard, so {host} can carry both a
-// separator and a traversal segment — enough to have authorization checked
-// against an attacker's authority while the bytes are served from a private
-// repository's mirror. Empty and "." segments are refused for the same reason:
-// they alias one mirror under several distinct upstream URLs.
-//
-// Rejecting rather than normalising is deliberate. Normalisation would have to
-// match filepath.Join's semantics exactly, forever, in every caller; refusing
-// the input keeps the two derivations trivially equal instead.
+// url.Parse keeps ".." (and %2f in {host}) where filepath.Join collapses it, and empty or "." segments alias
+// one mirror under several URLs. Rejecting, not normalising, keeps the two derivations trivially equal.
 func validateRepoTarget(host, pathValue string) error {
 	if host == "" {
 		return errors.New("empty host")
@@ -126,10 +101,7 @@ func validateRepoTarget(host, pathValue string) error {
 		case segment == "." || segment == "..":
 			return errors.Errorf("path traversal segment %q in %q", segment, host+"/"+pathValue)
 
-		// Repositories are named "repo" or "repo.git"; a bare ".git" segment is
-		// only a repository name to the ".git"-stripping in the repository path
-		// derivation, which turns it into an empty or trailing-slash identity
-		// that no longer names what the mirror path points at.
+		// ".git"-stripping turns a bare ".git" into an empty identity that no longer names the mirror.
 		case segment == ".git":
 			return errors.Errorf("bare %q segment in %q", segment, host+"/"+pathValue)
 
@@ -143,22 +115,11 @@ func validateRepoTarget(host, pathValue string) error {
 	return validateResolvesToSameRepo(host, pathValue)
 }
 
-// resolvesToSameRepo refuses targets on which the two independent derivations
-// of "which repository is this?" disagree.
+// resolvesToSameRepo refuses targets whose request and gitclone repository derivations disagree.
 //
-// Segment-level checks alone cannot see this. url.Parse decodes percent-escapes
-// a second time (ServeMux already decoded once, so %252e reaches this code as
-// %2e and only becomes ".." inside gitclone), and it splits ? and # off the
-// path entirely — so a target that looks like one repository here can name a
-// different one, or a different endpoint, by the time the mirror path and the
-// authorization probe URL are built from it.
-//
-// Requiring the round trip to be byte-identical is stronger than enumerating
-// the offending characters, and stays correct if either derivation changes.
-// allowGitSuffix says whether the target may still carry the one ".git" that
-// gitclone strips: raw client paths legitimately do, canonical repository paths
-// must not.
-func resolvesToSameRepo(host, target string, allowGitSuffix bool) error {
+// url.Parse decodes escapes again (%252e becomes "..") and splits off ? and #, so require a byte-identical
+// round trip. allowGitSuffix permits the one ".git" gitclone strips, which raw client paths may carry.
+func resolvesToSameRepo(host, target string, allowGitSuffix bool) error { //nolint:privatedoc // explains a security invariant
 	identity := host + "/" + target
 	resolved, err := gitclone.RepoPathFromURL("https://" + identity)
 	if err != nil {
@@ -168,57 +129,31 @@ func resolvesToSameRepo(host, target string, allowGitSuffix bool) error {
 	if allowGitSuffix {
 		want = strings.TrimSuffix(identity, ".git")
 	}
-	// gitclone builds an OS path; the comparison is about the segments, not the
-	// separator Windows would use.
+	// gitclone builds an OS path; compare segments, not the separator Windows would use.
 	if filepath.ToSlash(resolved) != want {
 		return errors.Errorf("target %q resolves to a different repository (%q)", identity, resolved)
 	}
 	return nil
 }
 
-// validateResolvesToSameRepo refuses a raw client path whose two derivations
-// disagree. It runs before any suffix stripping, where a trailing ".git" is
-// legitimate convention rather than divergence.
-func validateResolvesToSameRepo(host, pathValue string) error {
+// validateResolvesToSameRepo checks a raw client path, where a trailing ".git" is convention, not divergence.
+func validateResolvesToSameRepo(host, pathValue string) error { //nolint:privatedoc // explains why ".git" is allowed
 	return resolvesToSameRepo(host, pathValue, true)
 }
 
-// validateCanonicalRepoPath refuses a gated request whose repository path is not
-// already the canonical name of the mirror it will be served from.
+// validateCanonicalRepoPath refuses a repository path that is not already its mirror's canonical name.
 //
-// repoPathForRequest strips one endpoint suffix and one ".git" to name the
-// repository; gitclone strips a ".git" of its own when it turns that name back
-// into a mirror directory. A target that arrives with the suffix doubled —
-// "repo.git.git/ensure-refs" — keeps a residual ".git" through the first strip
-// and loses it in the second, so authorization is checked against
-// "host/repo.git" while the bytes come from the mirror of "host/repo".
-//
-// Unlike validateResolvesToSameRepo this tolerates no ".git" at all: repoPath is
-// meant to be canonical by this point, so any further stripping by gitclone is
-// itself the divergence. Asserting the invariant is stronger than counting
-// suffixes — stripping every ".git" instead would resolve "repo.git.git" but
-// strand ".git.git" on an empty path, where filepath.Join normalises the
-// trailing separator the identity string keeps, and the two derivations
-// disagree again.
-func validateCanonicalRepoPath(host, repoPath string) error {
+// Both repoPathForRequest and gitclone strip a ".git", so "repo.git.git" would authorize "repo.git" but serve
+// "repo". No ".git" is tolerated: stripping all of them instead would break on ".git.git".
+func validateCanonicalRepoPath(host, repoPath string) error { //nolint:privatedoc // explains a security invariant
 	return resolvesToSameRepo(host, repoPath, false)
 }
 
-// repoPathForRequest returns the repository path a request serves from, and
-// whether that request is subject to client authorization.
+// repoPathForRequest returns a request's repository path and whether it is gated (mirror-served).
 //
-// Only paths that can be answered from (or cause a fetch into) the local
-// mirror are gated. Requests that are always forwarded to upstream verbatim
-// are not: they carry the client's own credentials rather than cachew's (see
-// mayUseServiceCredentials), so upstream is left to enforce its own
-// authorization on them, and deriving a repository path from an arbitrary
-// forwarded path (LFS endpoints in particular) is not reliable enough to fail
-// closed on.
-// The order of the checks below MUST match handleRequest's dispatch order.
-// handleRequest recognises the mirror-serving suffixes before it looks at
-// ?service=, so testing the receive-pack exclusion first here would de-gate
-// requests that still get answered from the mirror.
-func repoPathForRequest(r *http.Request, pathValue string) (repoPath string, gated bool) {
+// Pass-through requests carry the client's credentials, so upstream enforces them. Check order MUST match
+// handleRequest's dispatch, else receive-pack exclusion could de-gate requests served from the mirror.
+func repoPathForRequest(r *http.Request, pathValue string) (repoPath string, gated bool) { //nolint:privatedoc // documents an ordering invariant
 	if base, ok := strings.CutSuffix(pathValue, EnsureRefsPath); ok {
 		return strings.TrimSuffix(base, ".git"), true
 	}
@@ -236,45 +171,29 @@ func repoPathForRequest(r *http.Request, pathValue string) (repoPath string, gat
 	return "", false
 }
 
-// mayUseServiceCredentials reports whether cachew's own service credentials may
-// replace the client's on the upstream leg of this request.
+// mayUseServiceCredentials reports whether cachew's credentials may replace the client's upstream.
 //
-// This is deliberately the same predicate as gating: substituting cachew's
-// broad credentials is only defensible once the client's access to that
-// specific repository has been established, which is exactly what
-// authorizeServe does for gated paths. On pass-through paths — push
-// (git-receive-pack), the LFS API, anything unrecognised — upstream is the only
-// authority, and it can only act as one if it sees the client's own
-// credentials, or their absence. Injecting cachew's there would let a client
-// with no upstream access push, or upload LFS objects, as cachew. Coupling the
-// two decisions means a new pass-through path cannot be handed cachew's
-// credentials without also being gated.
-func mayUseServiceCredentials(r *http.Request, pathValue string) bool {
+// Deliberately the gating predicate: only gated paths have checked the client, and on pass-through paths
+// (push, LFS) cachew's credentials would let anyone write as cachew.
+func mayUseServiceCredentials(r *http.Request, pathValue string) bool { //nolint:privatedoc // explains a security coupling
 	_, gated := repoPathForRequest(r, pathValue)
 	return gated
 }
 
-// backgroundFetchAllowed reports whether a proactive, credentialed background
-// fetch of this mirror may run now.
+// backgroundFetchAllowed reports whether a proactive, credentialed background fetch may run now.
 //
-// Repositories that require authentication are excluded entirely: refreshing
-// them in the background would use cachew's own broad credentials with no
-// client to authorize, so they are only refreshed on demand, off the back of a
-// request that already passed authorizeServe.
-func (s *Strategy) backgroundFetchAllowed(ctx context.Context, repo *gitclone.Repository) bool {
+// Auth-required repositories are excluded: with no client to authorize, they refresh only on authorized requests.
+func (s *Strategy) backgroundFetchAllowed(ctx context.Context, repo *gitclone.Repository) bool { //nolint:privatedoc // explains a security exclusion
 	if !s.fetchBackoffElapsed(ctx, repo) {
 		return false
 	}
 	return s.proactiveUpstreamContactAllowed(ctx, repo)
 }
 
-// proactiveUpstreamContactAllowed reports whether cachew may reach upstream for
-// repo with its own credentials and no client request driving it.
+// proactiveUpstreamContactAllowed reports whether cachew may contact upstream unprompted with its credentials.
 //
-// It is the authorization half of backgroundFetchAllowed, separated for the
-// proactive upstream contacts that are not fetches of the mirror and so have no
-// fetch backoff to observe.
-func (s *Strategy) proactiveUpstreamContactAllowed(ctx context.Context, repo *gitclone.Repository) bool {
+// The authorization half of backgroundFetchAllowed, for proactive contacts that have no fetch backoff.
+func (s *Strategy) proactiveUpstreamContactAllowed(ctx context.Context, repo *gitclone.Repository) bool { //nolint:privatedoc // explains why it is split out
 	if s.config.DisableUpstreamAuthz {
 		return true
 	}
@@ -294,8 +213,6 @@ func (s *Strategy) proactiveUpstreamContactAllowed(ctx context.Context, repo *gi
 	return true
 }
 
-// fetchBackoffElapsed reports whether the exponential backoff following
-// consecutive fetch failures has expired, so upstream may be retried.
 func (s *Strategy) fetchBackoffElapsed(ctx context.Context, repo *gitclone.Repository) bool {
 	wait := repo.BackgroundFetchBackoff(s.cloneManager.Config().FetchInterval)
 	if wait <= 0 {

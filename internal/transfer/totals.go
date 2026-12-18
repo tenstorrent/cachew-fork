@@ -21,15 +21,12 @@ var ErrAlreadySeeded = errors.New("lifetime totals were already seeded")
 //nolint:gochecknoglobals // Recording is package-level, like the global meter it records alongside.
 var installed atomic.Pointer[Totals]
 
-// Totals are the served and upstream-received byte totals across every process
-// that has used the same file, unlike the process counters, which restart at
-// zero.
+// Totals are the served and upstream-received byte totals persisted across processes sharing a file.
 type Totals struct {
 	path     string
 	served   atomic.Int64
 	received atomic.Int64
-	// mu serialises Save and Seed, so a seed cannot be lost to a concurrent save
-	// and is never applied twice.
+	// mu serialises Save and Seed so a seed is never lost to a concurrent save or applied twice.
 	mu     sync.Mutex
 	seeded bool
 }
@@ -41,9 +38,9 @@ type TotalsSnapshot struct {
 	Seeded                bool  `json:"seeded"`
 }
 
-// OpenTotals restores the totals saved at path, starting from zero when there is
-// no file. A file that does not parse is moved aside to path+".corrupt" and the
-// totals start from zero; reset reports that this happened.
+// OpenTotals restores the totals saved at path, starting from zero when there is no file.
+//
+// An unparseable file is moved aside to path+".corrupt" and the totals start from zero, reporting reset.
 func OpenTotals(path string) (totals *Totals, reset bool, err error) {
 	totals = &Totals{path: path}
 	data, err := os.ReadFile(path)
@@ -66,8 +63,7 @@ func OpenTotals(path string) (totals *Totals, reset bool, err error) {
 	return totals, false, nil
 }
 
-// Install makes t the totals every RecordServed and RecordReceived adds to, and
-// publishes them as cachew.lifetime.* counters.
+// Install makes t the target of RecordServed and RecordReceived and publishes it as cachew.lifetime.* counters.
 func (t *Totals) Install() {
 	installed.Store(t)
 	meter := otel.Meter("cachew.lifetime")
@@ -88,8 +84,9 @@ func (t *Totals) snapshot() TotalsSnapshot {
 	return TotalsSnapshot{ServedBytes: t.served.Load(), UpstreamReceivedBytes: t.received.Load(), Seeded: t.seeded}
 }
 
-// Seed adds history recorded before these totals existed. It succeeds once per
-// file, so a repeated seed cannot double count, and saves immediately.
+// Seed adds history recorded before these totals existed.
+//
+// It succeeds once per file, so a repeated seed cannot double count, and saves immediately.
 func (t *Totals) Seed(servedBytes, upstreamReceivedBytes int64) error {
 	if servedBytes < 0 || upstreamReceivedBytes < 0 {
 		return errors.Errorf("seed byte counts must not be negative, got served=%d upstream=%d",
@@ -100,8 +97,7 @@ func (t *Totals) Seed(servedBytes, upstreamReceivedBytes int64) error {
 	if t.seeded {
 		return ErrAlreadySeeded
 	}
-	// Persist before committing so a failed save leaves the seed retryable.
-	// Adding rather than storing keeps bytes recorded while the file is written.
+	// Persist first so a failed save stays retryable; adding, not storing, keeps bytes recorded during the write.
 	staged := t.snapshot()
 	staged.ServedBytes += servedBytes
 	staged.UpstreamReceivedBytes += upstreamReceivedBytes

@@ -62,9 +62,7 @@ func newInfoRefsFixture(t *testing.T, checkInterval ...time.Duration) *infoRefsF
 	return newInfoRefsFixtureWithConfig(t, git.Config{DisableUpstreamAuthz: true}, cloneConfig)
 }
 
-// newInfoRefsFixtureWithConfig builds the fixture with the given strategy and
-// clone manager configuration; the clone manager's MirrorRoot is always the
-// fixture's own.
+// newInfoRefsFixtureWithConfig builds the fixture with the given configs; MirrorRoot is always the fixture's own.
 func newInfoRefsFixtureWithConfig(t *testing.T, gitConfig git.Config, cloneConfig gitclone.Config) *infoRefsFixture {
 	t.Helper()
 

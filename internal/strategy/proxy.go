@@ -85,11 +85,8 @@ func NewHTTPProxy(ctx context.Context, c cache.Cache, _ Mux, spools *spool.Regis
 	return p, nil
 }
 
-// writeProxyError writes err as the HTTP response, preferring the status code
-// carried by an httputil.HTTPResponder (e.g. a wrapped cache open/create
-// failure) over always collapsing to 502, which discards genuine 4xx/5xx
-// status codes the shared handler already computed.
-func writeProxyError(err error, w http.ResponseWriter, r *http.Request) {
+// writeProxyError prefers an httputil.HTTPResponder's status over 502, keeping genuine 4xx/5xx codes.
+func writeProxyError(err error, w http.ResponseWriter, r *http.Request) { //nolint:privatedoc // explains why 502 is not always used
 	if h, ok := errors.AsType[httputil.HTTPResponder](err); ok {
 		h.WriteHTTP(w, r)
 		return

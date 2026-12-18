@@ -9,8 +9,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/gitclone"
 )
 
-// SetAuthzHTTPClient points the strategy's upstream authorization probes at a
-// test client.
+// SetAuthzHTTPClient points the strategy's upstream authorization probes at a test client.
 func (s *Strategy) SetAuthzHTTPClient(client *http.Client) { s.authz.SetHTTPClient(client) }
 
 // TestableGoproxyCacher exposes goproxyCacher.Put for external tests.

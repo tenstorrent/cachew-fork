@@ -9,11 +9,8 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
 
-// packFileSizes returns the size of each pack file in the repository at
-// repoPath, keyed by file name. A missing or unreadable pack directory yields
-// no entries: the sizes only feed a metric, which must never fail a clone or
-// fetch.
-func packFileSizes(repoPath string) map[string]int64 {
+// packFileSizes swallows read errors because the sizes only feed a metric, which must never fail a clone or fetch.
+func packFileSizes(repoPath string) map[string]int64 { //nolint:privatedoc // explains why errors are ignored
 	entries, err := os.ReadDir(filepath.Join(repoPath, "objects", "pack"))
 	if err != nil {
 		return nil
@@ -32,15 +29,11 @@ func packFileSizes(repoPath string) map[string]int64 {
 	return sizes
 }
 
-// recordReceivedPacks counts the packs in after that were not in before as pack
-// data received from upstream.
+// recordReceivedPacks counts packs new since before as data received from upstream.
 //
-// Mirrors keep every received pack as written (transfer.unpackLimit=1, and
-// clone never unpacks), and fetches hold the fetch exclusion that repack and
-// prune also take, so a pack that appeared during the transfer is the transfer.
-// A thin pack is completed with its base objects on receipt, so this slightly
-// overstates the bytes on the wire.
-func recordReceivedPacks(ctx context.Context, before, after map[string]int64) {
+// Valid because mirrors never unpack and fetches exclude repack/prune, so new packs are the transfer.
+// Thin packs are completed on receipt, so this slightly overstates wire bytes.
+func recordReceivedPacks(ctx context.Context, before, after map[string]int64) { //nolint:privatedoc // documents the invariant the count relies on
 	var received int64
 	for name, size := range after {
 		if _, existed := before[name]; !existed {

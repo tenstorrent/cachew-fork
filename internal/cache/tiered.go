@@ -75,13 +75,12 @@ func (c authoritativeCache) Namespace(namespace Namespace) Cache {
 	return authoritativeCache{Cache: c.Cache.Namespace(namespace)}
 }
 
-// Unwrap exposes the wrapped backend. Embedding the Cache interface promotes
-// only Cache's methods, so optional interfaces like SizeLimiter are otherwise
-// invisible through the wrapper.
+// Unwrap exposes the wrapped backend.
+//
+// Embedding Cache promotes only its methods, so optional interfaces like SizeLimiter are otherwise invisible.
 func (c authoritativeCache) Unwrap() Cache { return c.Cache }
 
-// cacheUnwrapper is implemented by wrappers that expose the cache they wrap, so
-// an assertion for an optional interface reaches the backend.
+// cacheUnwrapper lets an assertion for an optional interface reach the backend behind a wrapper.
 type cacheUnwrapper interface {
 	Unwrap() Cache
 }
@@ -293,16 +292,14 @@ func StatAuthoritative(ctx context.Context, c Cache, key Key, opts ...Option) (h
 	return headers, errors.WithStack(err)
 }
 
-// SizeLimiter is a cache with a local size limit that can be changed at
-// runtime, so space can be shared with another component on the same volume.
+// SizeLimiter is a cache whose local size limit can change at runtime, to share a volume with another component.
 //
-// Backends with no local size limit do not implement it. S3 is one: its
-// reclamation is a bucket lifecycle policy. Callers must treat its absence as
-// "this cache takes no part in a shared budget".
+// Backends with no local limit (e.g. S3, reclaimed by bucket lifecycle) do not implement it; callers must
+// treat its absence as "this cache takes no part in a shared budget".
 type SizeLimiter interface {
-	// SetSizeLimit reassigns the limit eviction enforces, in bytes. It is
-	// capped by the configured limit, so a caller can only ever hand the cache
-	// less space than the operator allowed.
+	// SetSizeLimit reassigns the limit eviction enforces, in bytes.
+	//
+	// It is capped by the configured limit, so a caller can never grant more space than the operator allowed.
 	SetSizeLimit(ctx context.Context, limitBytes int64)
 	// SizeLimit returns the limit currently being enforced, in bytes.
 	SizeLimit() int64
@@ -312,11 +309,9 @@ var _ SizeLimiter = (*Tiered)(nil)
 
 // localSizeLimiter returns the first tier with an adjustable size limit.
 //
-// The first such tier is the most local one, and so the one sharing a volume
-// with anything else competing for space. Deeper tiers are remote or
-// authoritative and are left alone, because shrinking them could discard the
-// only copy.
-func (t Tiered) localSizeLimiter() (SizeLimiter, bool) {
+// The first is the most local, sharing a volume with competitors; deeper tiers are remote or authoritative and
+// left alone, because shrinking them could discard the only copy.
+func (t Tiered) localSizeLimiter() (SizeLimiter, bool) { //nolint:privatedoc // explains why deeper tiers are skipped
 	for _, c := range t.caches {
 		if sl, ok := resolveLocalSizeLimiter(c); ok {
 			return sl, true
@@ -325,16 +320,14 @@ func (t Tiered) localSizeLimiter() (SizeLimiter, bool) {
 	return nil, false
 }
 
-// SetSizeLimit forwards to the most local tier that has an adjustable limit, and
-// does nothing when no tier has one.
+// SetSizeLimit forwards to the most local tier with an adjustable limit, and does nothing when none has one.
 func (t Tiered) SetSizeLimit(ctx context.Context, limitBytes int64) {
 	if sl, ok := t.localSizeLimiter(); ok {
 		sl.SetSizeLimit(ctx, limitBytes)
 	}
 }
 
-// SizeLimit reports the limit of the most local tier that has an adjustable one,
-// and 0 when no tier has one.
+// SizeLimit reports the limit of the most local tier with an adjustable one, and 0 when none has one.
 func (t Tiered) SizeLimit() int64 {
 	if sl, ok := t.localSizeLimiter(); ok {
 		return sl.SizeLimit()
@@ -342,17 +335,11 @@ func (t Tiered) SizeLimit() int64 {
 	return 0
 }
 
-// resolveLocalSizeLimiter finds the size limiter for the most local copy behind
-// c, reporting whether one exists.
+// resolveLocalSizeLimiter unwraps wrappers because authoritativeCache hides the backend's SizeLimiter.
 //
-// Wrappers are unwrapped before each assertion, because a single-backend cache
-// is wrapped in authoritativeCache and that hides the backend's SizeLimiter.
-//
-// Tiered is resolved through its tiers instead of asserted directly, because it
-// satisfies SizeLimiter whether or not any tier behind it is adjustable.
-// Asserting it would report success for an all-remote tier set, and the caller
-// would reserve budget no cache can use.
-func resolveLocalSizeLimiter(c Cache) (SizeLimiter, bool) {
+// Tiered is resolved through its tiers, not asserted: it always satisfies SizeLimiter, so asserting it would
+// succeed for all-remote tiers and the caller would reserve budget no cache can use.
+func resolveLocalSizeLimiter(c Cache) (SizeLimiter, bool) { //nolint:privatedoc // explains unwrapping and the Tiered special case
 	for c != nil {
 		if t, ok := c.(Tiered); ok {
 			return t.localSizeLimiter()
@@ -369,12 +356,10 @@ func resolveLocalSizeLimiter(c Cache) (SizeLimiter, bool) {
 	return nil, false
 }
 
-// SetLocalSizeLimit sets the local size limit of whichever backend behind c has
-// one, returning the limit now in force and whether any backend had one.
+// SetLocalSizeLimit sets the local size limit behind c, returning the limit in force and whether any backend had one.
 //
-// The limit in force can be below limitBytes, because a backend caps the request
-// at its configured limit. A caller dividing a shared budget must use the
-// returned value, or it holds back space the cache cannot use.
+// The limit in force can be below limitBytes because backends cap it at their configured limit; callers dividing
+// a shared budget must use the returned value, or they hold back space the cache cannot use.
 func SetLocalSizeLimit(ctx context.Context, c Cache, limitBytes int64) (int64, bool) {
 	sl, ok := resolveLocalSizeLimiter(c)
 	if !ok {

@@ -28,8 +28,9 @@ const (
 
 var authzBlob = []byte("private layer") //nolint:gochecknoglobals
 
-// tokenRegistry is a GHCR-like registry: Basic credentials are exchanged for a token, anonymous tokens read only
-// public repositories, and a raw personal access token is also accepted as a Bearer token.
+// tokenRegistry is a GHCR-like registry exchanging Basic credentials for tokens.
+//
+// Anonymous tokens read only public repositories, and a raw personal access token is also accepted as a Bearer token.
 type tokenRegistry struct {
 	server *httptest.Server
 
@@ -148,8 +149,8 @@ func newAuthzOCIMux(t *testing.T, f *tokenRegistry, c cache.Cache, grantTTL time
 	return mux
 }
 
-func basicAuth(username, password string) http.Header {
-	return http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))}}
+func basicAuth(password string) http.Header {
+	return http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+password))}}
 }
 
 func ociPaths(repo string) []string {
@@ -170,14 +171,14 @@ func TestOCIClientAuthz(t *testing.T) {
 	}{
 		{name: "PublicAnonymous", repo: authzPublicRepo, want: http.StatusOK},
 		{name: "PublicAnonymousWarm", repo: authzPublicRepo, warm: true, want: http.StatusOK},
-		{name: "PublicBadCredentials", repo: authzPublicRepo, header: basicAuth("alice", "wrong"), want: http.StatusOK},
-		{name: "PrivateBasic", repo: authzPrivateRepo, header: basicAuth("alice", authzClientPAT), want: http.StatusOK},
+		{name: "PublicBadCredentials", repo: authzPublicRepo, header: basicAuth("wrong"), want: http.StatusOK},
+		{name: "PrivateBasic", repo: authzPrivateRepo, header: basicAuth(authzClientPAT), want: http.StatusOK},
 		{name: "PrivateBearer", repo: authzPrivateRepo, header: http.Header{"Authorization": {"Bearer " + authzClientPAT}},
 			want: http.StatusOK},
 		{name: "PrivateAnonymous", repo: authzPrivateRepo, want: http.StatusUnauthorized},
 		{name: "PrivateAnonymousWarm", repo: authzPrivateRepo, warm: true, want: http.StatusUnauthorized},
-		{name: "PrivateWrongPassword", repo: authzPrivateRepo, header: basicAuth("alice", "wrong"), want: http.StatusForbidden},
-		{name: "PrivateWrongPasswordWarm", repo: authzPrivateRepo, warm: true, header: basicAuth("alice", "wrong"),
+		{name: "PrivateWrongPassword", repo: authzPrivateRepo, header: basicAuth("wrong"), want: http.StatusForbidden},
+		{name: "PrivateWrongPasswordWarm", repo: authzPrivateRepo, warm: true, header: basicAuth("wrong"),
 			want: http.StatusForbidden},
 		{name: "PrivateWrongBearerWarm", repo: authzPrivateRepo, warm: true,
 			header: http.Header{"Authorization": {"Bearer stolen"}}, want: http.StatusForbidden},
@@ -190,7 +191,7 @@ func TestOCIClientAuthz(t *testing.T) {
 			mux := newAuthzOCIMux(t, f, nil, 0)
 			if tt.warm {
 				for _, path := range ociPaths(tt.repo) {
-					assert.Equal(t, http.StatusOK, serveOCI(t, mux, http.MethodGet, path, basicAuth("alice", authzClientPAT)).Code, path)
+					assert.Equal(t, http.StatusOK, serveOCI(t, mux, http.MethodGet, path, basicAuth(authzClientPAT)).Code, path)
 				}
 			}
 			for _, path := range ociPaths(tt.repo) {
@@ -215,7 +216,7 @@ func TestOCIPrivateBlobUnreachableThroughPublicRepository(t *testing.T) {
 	mux := newAuthzOCIMux(t, f, nil, 0)
 	blobPath := "/blobs/" + digest.FromBytes(authzBlob).String()
 
-	private := serveOCI(t, mux, http.MethodGet, "/oci/example.io/v2/"+authzPrivateRepo+blobPath, basicAuth("alice", authzClientPAT))
+	private := serveOCI(t, mux, http.MethodGet, "/oci/example.io/v2/"+authzPrivateRepo+blobPath, basicAuth(authzClientPAT))
 	assert.Equal(t, http.StatusOK, private.Code)
 
 	public := serveOCI(t, mux, http.MethodGet, "/oci/example.io/v2/"+authzPublicRepo+blobPath, nil)
@@ -231,7 +232,7 @@ func TestOCIPingChallenge(t *testing.T) {
 		wantChallenge string
 	}{
 		{name: "Anonymous", want: http.StatusUnauthorized, wantChallenge: authzChallenge},
-		{name: "WithCredentials", header: basicAuth("alice", authzClientPAT), want: http.StatusOK},
+		{name: "WithCredentials", header: basicAuth(authzClientPAT), want: http.StatusOK},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -259,7 +260,7 @@ func TestOCIClientGrantCache(t *testing.T) {
 			mux := newAuthzOCIMux(t, f, nil, tt.grantTTL)
 			path := "/oci/example.io/v2/" + authzPrivateRepo + "/manifests/latest"
 			for range 3 {
-				assert.Equal(t, http.StatusOK, serveOCI(t, mux, http.MethodGet, path, basicAuth("alice", authzClientPAT)).Code)
+				assert.Equal(t, http.StatusOK, serveOCI(t, mux, http.MethodGet, path, basicAuth(authzClientPAT)).Code)
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -279,7 +280,7 @@ func TestAPIV1OCIObjectAuthz(t *testing.T) {
 	oci := newAuthzOCIMux(t, f, root.Namespace("oci"), 0)
 	blobDigest := digest.FromBytes(authzBlob).String()
 	assert.Equal(t, http.StatusOK, serveOCI(t, oci, http.MethodGet,
-		"/oci/example.io/v2/"+authzPrivateRepo+"/blobs/"+blobDigest, basicAuth("alice", authzClientPAT)).Code)
+		"/oci/example.io/v2/"+authzPrivateRepo+"/blobs/"+blobDigest, basicAuth(authzClientPAT)).Code)
 	manifestDigest := digest.FromString(fmt.Sprintf(`{"manifest":%q}`, authzPublicRepo)).String()
 	assert.Equal(t, http.StatusOK, serveOCI(t, oci, http.MethodGet,
 		"/oci/example.io/v2/"+authzPublicRepo+"/manifests/"+manifestDigest, nil).Code)
@@ -299,13 +300,13 @@ func TestAPIV1OCIObjectAuthz(t *testing.T) {
 		header http.Header
 		want   int
 	}{
-		{name: "PrivateWithCredentials", method: http.MethodGet, key: privateKey, header: basicAuth("alice", authzClientPAT),
+		{name: "PrivateWithCredentials", method: http.MethodGet, key: privateKey, header: basicAuth(authzClientPAT),
 			want: http.StatusOK},
 		{name: "PrivateAnonymous", method: http.MethodGet, key: privateKey, want: http.StatusNotFound},
-		{name: "PrivateWrongPassword", method: http.MethodHead, key: privateKey, header: basicAuth("alice", "wrong"),
+		{name: "PrivateWrongPassword", method: http.MethodHead, key: privateKey, header: basicAuth("wrong"),
 			want: http.StatusNotFound},
 		{name: "PublicAnonymous", method: http.MethodGet, key: publicKey, want: http.StatusOK},
-		{name: "LegacyWithoutRepository", method: http.MethodGet, key: legacy, header: basicAuth("alice", authzClientPAT),
+		{name: "LegacyWithoutRepository", method: http.MethodGet, key: legacy, header: basicAuth(authzClientPAT),
 			want: http.StatusNotFound},
 		{name: "RelabelRefused", method: http.MethodPatch, key: privateKey,
 			header: http.Header{strategy.OCITargetHeader: {f.server.URL + "/" + authzPublicRepo}}, want: http.StatusForbidden},

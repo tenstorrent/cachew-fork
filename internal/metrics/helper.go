@@ -79,36 +79,20 @@ func NewHistogram(meter metric.Meter, path, unit, description string, buckets []
 	return h
 }
 
-// NewConstGauge publishes a value that is fixed for the life of the process,
-// such as whether a config flag is set.
+// NewConstGauge publishes a value fixed for the life of the process, such as whether a config flag is set.
 //
-// It must be an asynchronous gauge rather than an Int64Gauge written once at
-// construction. Instruments obtained from otel.Meter before
-// otel.SetMeterProvider installs a real provider are delegating stubs whose
-// Record is a no-op, and setting the delegate later only forwards subsequent
-// measurements — a single write made before that point is lost with no error.
-// An observable registration is replayed against the delegate and re-observed
-// on every collection, so it survives being constructed before metrics
-// initialisation.
+// It is observable because instruments created before otel.SetMeterProvider are stubs that silently drop a one-off
+// Record, whereas an observable registration is replayed against the real provider.
 func NewConstGauge(
 	meter metric.Meter, path, unit, description string, value int64, attrs ...attribute.KeyValue,
 ) metric.Int64ObservableGauge {
 	return NewObservableGauge(meter, path, unit, description, func() int64 { return value }, attrs...)
 }
 
-// NewObservableGauge publishes whatever observe returns, re-read on every
-// collection.
+// NewObservableGauge publishes whatever observe, which must not block, returns on every collection.
 //
-// Prefer this over an Int64Gauge for any "current value of X" series. A
-// synchronous gauge only appears in the exporter's output once something calls
-// Record, so a value that is correct from startup and rarely changes is either
-// missing entirely or stale: a caller that skips the write when the value is
-// unchanged never publishes the steady state at all. Observing at collection
-// time also means the series survives being constructed before
-// otel.SetMeterProvider installs a real provider, for the reason described on
-// [NewConstGauge].
-//
-// observe is called on the collection path, so it must not block.
+// Prefer it to an Int64Gauge for "current value of X": a synchronous gauge never publishes a steady state nobody
+// Records, and this survives construction before metrics initialisation (see [NewConstGauge]).
 func NewObservableGauge(
 	meter metric.Meter, path, unit, description string, observe func() int64, attrs ...attribute.KeyValue,
 ) metric.Int64ObservableGauge {
@@ -127,12 +111,10 @@ func NewObservableGauge(
 	return g
 }
 
-// NewObservableCounter publishes a monotonic total that observe returns, re-read
-// on every collection. Use it for a total kept outside the meter, such as one
-// restored from disk at startup, which a synchronous counter could only replay
-// as a single jump.
+// NewObservableCounter publishes the monotonic total observe, which must not block, returns on every collection.
 //
-// observe is called on the collection path, so it must not block.
+// Use it for a total kept outside the meter, such as one restored from disk, which a synchronous counter could only
+// replay as a single jump.
 func NewObservableCounter(
 	meter metric.Meter, path, unit, description string, observe func() int64, attrs ...attribute.KeyValue,
 ) metric.Int64ObservableCounter {
@@ -151,16 +133,10 @@ func NewObservableCounter(
 	return c
 }
 
-// RegisterObservableGauge is [NewObservableGauge] for a value owned by
-// something with a lifetime shorter than the process, returning a registration
-// the owner unregisters when it closes.
+// RegisterObservableGauge is [NewObservableGauge] for an owner shorter-lived than the process, which unregisters on close.
 //
-// A callback attached to the instrument itself cannot be detached, so a closed
-// owner would keep being observed: its stale value would be published forever,
-// and reopening the owner would publish a second measurement with the same
-// attributes for the same series.
-//
-// observe is called on the collection path, so it must not block.
+// An instrument's own callback cannot be detached, so a closed owner would publish a stale value forever and a reopened
+// one a duplicate series. observe is called on the collection path, so it must not block.
 func RegisterObservableGauge(
 	meter metric.Meter, path, unit, description string, observe func() int64, attrs ...attribute.KeyValue,
 ) metric.Registration {

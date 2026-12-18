@@ -18,8 +18,6 @@ import (
 
 func allowAll(next http.Handler) http.Handler { return next }
 
-// freePort reserves a port and releases it, so the metrics server can bind it
-// without colliding with a parallel test.
 func freePort(t *testing.T) int {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -29,12 +27,10 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// TestMetricsListenerIsGatedByPolicy pins the leak this closes: the metrics
-// listener was a structurally separate http.Server with no middleware, so it
-// served on every interface regardless of the configured policy. Several series
-// are labelled with the org/repo name of every repository cachew has checked or
-// mirrored, so reaching the port enumerated private repository names without
-// passing any repository-level authorization.
+// TestMetricsListenerIsGatedByPolicy pins that the metrics listener honours the configured policy.
+//
+// It was a separate http.Server with no middleware, and series labelled with org/repo names let anyone reaching the
+// port enumerate private repositories.
 func TestMetricsListenerIsGatedByPolicy(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -45,8 +41,7 @@ func TestMetricsListenerIsGatedByPolicy(t *testing.T) {
 			wantStatus: http.StatusForbidden},
 		{name: "AllowPolicyServes", policy: "package cachew.authz\n\ndefault allow := true\n",
 			wantStatus: http.StatusOK},
-		// The shipped default must not leak on a fresh deployment. Requests
-		// here arrive from 127.0.0.1, which the default policy permits.
+		// The shipped default must not leak; requests here come from 127.0.0.1, which it permits.
 		{name: "DefaultPolicyAllowsLoopback", wantStatus: http.StatusOK},
 	}
 
@@ -79,8 +74,7 @@ func TestMetricsListenerIsGatedByPolicy(t *testing.T) {
 	}
 }
 
-// TestDefaultPolicyDeniesRemoteMetrics pins that the shipped default treats
-// /metrics like /api and /admin rather than falling into the permissive branch.
+// TestDefaultPolicyDeniesRemoteMetrics pins that the default policy treats /metrics like /api and /admin, not permissively.
 func TestDefaultPolicyDeniesRemoteMetrics(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{})
 	authorizer, err := opa.New(ctx, opa.Config{})
@@ -99,9 +93,7 @@ func TestDefaultPolicyDeniesRemoteMetrics(t *testing.T) {
 	assert.NotContains(t, recorder.Body.String(), "go_goroutines")
 }
 
-// TestServeMetricsRequiresAuthorization pins that the gate cannot be dropped by
-// omission: a caller that passes no middleware gets an error instead of an
-// ungated listener.
+// TestServeMetricsRequiresAuthorization pins that passing no middleware errors instead of serving an ungated listener.
 func TestServeMetricsRequiresAuthorization(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{})
 	client, err := metrics.New(ctx, metrics.Config{
@@ -117,9 +109,8 @@ func TestServeMetricsRequiresAuthorization(t *testing.T) {
 	assert.Contains(t, err.Error(), "requires an authorization middleware")
 }
 
-// getWhenReady polls until the metrics listener accepts connections, since
-// ServeMetrics starts it in the background.
-func getWhenReady(t *testing.T, url string) *http.Response {
+// getWhenReady polls until the metrics listener accepts connections, since ServeMetrics starts it in the background.
+func getWhenReady(t *testing.T, url string) *http.Response { //nolint:privatedoc // explains why polling is needed
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {

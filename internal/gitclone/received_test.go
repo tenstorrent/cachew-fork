@@ -45,9 +45,8 @@ func totalPackBytes(sizes map[string]int64) int64 {
 	return total
 }
 
-// pushRandomCommit adds a commit carrying incompressible content upstream, so
-// the next fetch has to transfer a pack of known minimum size.
-func pushRandomCommit(t *testing.T, upstreamPath string) {
+// pushRandomCommit pushes incompressible content so the next fetch transfers a pack of known minimum size.
+func pushRandomCommit(t *testing.T, upstreamPath string) { //nolint:privatedoc // explains why the content is random
 	t.Helper()
 	work := filepath.Join(t.TempDir(), "push")
 	run := func(args ...string) {
@@ -68,8 +67,7 @@ func TestCloneAndFetchCountReceivedPackBytes(t *testing.T) {
 	t.Cleanup(func() { otel.SetMeterProvider(prev) })
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 
-	// file:// forces the pack protocol that https upstreams use; a plain path
-	// would copy the upstream's loose objects instead.
+	// file:// forces the pack protocol https uses; a plain path would copy loose objects instead.
 	upstreamPath := createBareRepo(t, t.TempDir())
 	repo := &Repository{
 		state:       StateEmpty,

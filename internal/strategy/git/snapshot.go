@@ -416,9 +416,9 @@ func (s *Strategy) scheduleSnapshotJobsAfter(repo *gitclone.Repository, baseDela
 		return s.generateAndUploadSnapshot(ctx, repo)
 	})
 	submit(snapshotJobLFS, s.config.SnapshotInterval, func(ctx context.Context) (string, error) {
-		// Unlike the base snapshot, whose fetch is a separable pre-step, this job
-		// cannot run at all without reaching upstream: "git lfs fetch" contacts
-		// the host with cachew's credentials and no client request behind it.
+		// Unlike the base snapshot, this job cannot run at all without contacting upstream.
+		//
+		// "git lfs fetch" reaches the host with cachew's credentials and no client request behind it.
 		if !s.proactiveUpstreamContactAllowed(ctx, repo) {
 			return "", nil
 		}
@@ -1525,8 +1525,7 @@ func (s *Strategy) generateAndUploadLFSSnapshot(ctx context.Context, repo *gitcl
 		// The .git/lfs size is a best-effort proxy for bytes fetched; a failed walk must not fail the snapshot.
 		if size, walkErr := dirSizeBytes(lfsDir); walkErr == nil {
 			s.metrics.recordLFSPhaseBytes(ctx, upstream, "fetch", size)
-			// The work directory is recreated for each snapshot, so everything
-			// in .git/lfs is what this fetch downloaded.
+			// The work directory is recreated per snapshot, so all of .git/lfs is what this fetch downloaded.
 			transfer.RecordReceived(ctx, transfer.SourceLFS, "git", size)
 		} else {
 			logger.DebugContext(ctx, "Failed to size .git/lfs after fetch", "upstream", upstream, "error", walkErr)
@@ -1580,14 +1579,10 @@ func dirSizeBytes(root string) (int64, error) {
 	return total, err
 }
 
-// measureDirSizeBytes is dirSizeBytes that reports what it skipped. exact is
-// false when an entry that still takes up space went uncounted, so a caller
-// that must not act on a short count can tell.
+// measureDirSizeBytes is dirSizeBytes, with exact false when an existing but unreadable entry went uncounted.
 //
-// A vanished entry keeps exact true. Repacks and evictions delete files under a
-// walk in progress, and those bytes really are gone, so treating that as a gap
-// would suppress every pass. Only an entry that exists but could not be read,
-// such as an unreadable subtree, leaves bytes the sum omits.
+// Vanished entries keep exact true: repacks and evictions delete files mid-walk and those bytes really are gone, so
+// counting them as gaps would suppress every pass.
 func measureDirSizeBytes(root string) (total int64, exact bool, err error) {
 	exact = true
 	err = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {

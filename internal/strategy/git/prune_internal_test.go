@@ -21,8 +21,7 @@ func TestPruneConfigKeys(t *testing.T) {
 	assert.NoError(t, hcl.Unmarshal([]byte("prune-interval = \"24h\"\n"), &cfg))
 	assert.Equal(t, 24*time.Hour, cfg.PruneInterval)
 
-	// Off by default: pruning rewrites every pack and blocks fetches while it
-	// runs, so an upgrade must not start doing it unasked.
+	// Off by default: pruning rewrites every pack and blocks fetches, so an upgrade must not start it unasked.
 	var defaults Config
 	assert.NoError(t, hcl.Unmarshal(nil, &defaults))
 	assert.Equal(t, time.Duration(0), defaults.PruneInterval)
@@ -51,8 +50,7 @@ func TestPruneMetricSeriesName(t *testing.T) {
 
 	m := newGitMetrics(ctx, Config{}, logging.FromContext(ctx))
 	m.recordPruneReclaimed(ctx, "github.com/org/repo", 4096)
-	// A prune measuring flat or negative reclaims nothing, and recording it
-	// would make the counter read as reclamation that did not happen.
+	// A flat or negative prune must not be recorded, or the counter shows reclamation that did not happen.
 	m.recordPruneReclaimed(ctx, "github.com/org/repo", -4096)
 	m.recordOperation(ctx, "prune", "success", "background", time.Second)
 

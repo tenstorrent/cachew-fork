@@ -42,10 +42,10 @@ func TestUploadPackPackThreadBudgetOverridesMirrorPackThreads(t *testing.T) {
 	}
 }
 
-// traceGitOnPath puts a git wrapper first on PATH that turns on trace2 event
-// logging of pack.threads, so every git process spawned below cachew, down to
-// pack-objects, reports the value it resolved. It returns the trace file.
-func traceGitOnPath(t *testing.T) string {
+// traceGitOnPath puts a git wrapper logging pack.threads via trace2 first on PATH, returning the trace file.
+//
+// Every git process spawned below cachew, down to pack-objects, then reports the value it resolved.
+func traceGitOnPath(t *testing.T) string { //nolint:privatedoc // explains what the trace captures
 	t.Helper()
 	realGit, err := exec.LookPath("git")
 	assert.NoError(t, err)
@@ -59,9 +59,9 @@ GIT_TRACE2_EVENT=%q GIT_TRACE2_CONFIG_PARAMS=pack.threads exec %q "$@"
 	return trace
 }
 
-// effectivePackThreads returns the last pack.threads value trace2 reported for
-// the named git command; git reports each scope in precedence order, so the last
-// one is the value the command used.
+// effectivePackThreads returns the last pack.threads value trace2 reported for the named git command.
+//
+// git reports each scope in precedence order, so the last one is the value the command used.
 func effectivePackThreads(t *testing.T, trace, command string) string {
 	t.Helper()
 	f, err := os.Open(trace) //nolint:gosec // test-owned temp path

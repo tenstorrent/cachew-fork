@@ -137,11 +137,10 @@ func TestStartupMaintenancePassPrunesAndRepacksTheMirror(t *testing.T) {
 		"nothing in this test ran on the periodic schedule")
 }
 
-// TestCancelMaintenanceJobsCancelsPendingStartupPass covers the gap flagged in
-// review: startupMaintenanceJobID is deliberately absent from maintenanceJobIDs,
-// so without separate tracking a startup pass still sitting on the queue (not
-// yet started) would survive cancelMaintenanceJobs and could later run against
-// a mirror an eviction deleted out from under it.
+// TestCancelMaintenanceJobsCancelsPendingStartupPass guards a queued startup pass surviving cancelMaintenanceJobs.
+//
+// startupMaintenanceJobID is deliberately absent from maintenanceJobIDs, so without separate tracking the pass
+// could later run against a mirror an eviction deleted.
 func TestCancelMaintenanceJobsCancelsPendingStartupPass(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 1)
@@ -168,10 +167,10 @@ func TestCancelMaintenanceJobsCancelsPendingStartupPass(t *testing.T) {
 		"nothing pending means nothing to reschedule if eviction backs off")
 }
 
-// TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned exercises
-// the actual race: a startup pass is queued but has not started when quota
-// eviction runs, the mirror's queue is otherwise busy so eviction backs off,
-// and the pass must survive that round trip rather than being silently lost.
+// TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned exercises the eviction back-off race.
+//
+// A queued startup pass is cancelled by quota eviction, which then backs off from a busy mirror; the pass must
+// survive that round trip rather than being silently lost.
 func TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 1)
@@ -206,8 +205,7 @@ func TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned(t *testin
 		},
 	}
 
-	// Occupy the mirror's own queue so the startup pass submitted next sits
-	// pending instead of running immediately.
+	// Occupy the mirror's queue so the startup pass submitted next sits pending instead of running immediately.
 	holdStarted, holdRelease := make(chan struct{}), make(chan struct{})
 	sched.Submit(upstream, "test-hold-queue", func(context.Context) error {
 		close(holdStarted)
@@ -218,9 +216,7 @@ func TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned(t *testin
 
 	s.scheduleStartupMaintenance(repo)
 
-	// The mirror is nominally over budget, but its queue is busy: eviction must
-	// cancel the pending pass, decline to delete the mirror, and put the pass
-	// back rather than leaving it cancelled.
+	// Over budget but busy: eviction must cancel the pending pass, keep the mirror, and put the pass back.
 	s.reclaimMirrorsToFit(ctx, map[string]int64{upstream: 1024}, 1024, 0)
 	assert.Equal(t, 1, len(cm.All()), "a busy mirror must not be evicted")
 
@@ -242,9 +238,9 @@ func TestReclaimMirrorsToFitReschedulesPendingStartupPassWhenAbandoned(t *testin
 		"the rescheduled startup pass must actually run once the queue frees up, not be lost")
 }
 
-// queueCapturingScheduler records the queue a job landed on, which
-// capturingScheduler discards. The startup pass submits one job per mirror
-// under a single job ID, so the queue is the only thing distinguishing them.
+// queueCapturingScheduler records the queue a job landed on, which capturingScheduler discards.
+//
+// The startup pass submits one job per mirror under a single job ID, so the queue is all that distinguishes them.
 type queueCapturingScheduler struct {
 	submitted map[string]string
 	runs      map[string]func(ctx context.Context) error

@@ -17,9 +17,9 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz/authztest"
 )
 
-// stubTransport stands in for an upstream git host. A 200 with no body override
-// answers as one serving the repository, so probes see the advertisement a real
-// host sends; contentType and body let a test serve some other 200 instead.
+// stubTransport stands in for an upstream git host.
+//
+// A 200 with no body override serves the advertisement a real host sends; contentType and body serve some other 200.
 type stubTransport struct {
 	status      int
 	contentType string
@@ -76,10 +76,9 @@ func TestRepoPathForRequest(t *testing.T) {
 			path: "org/repo/lfs-snapshot.tar.zst", wantRepo: "org/repo", wantGate: true},
 		{name: "ReceivePackAdvertisement", method: http.MethodGet, target: "/git/github.com/org/repo/info/refs?service=git-receive-pack",
 			path: "org/repo/info/refs"},
-		// A mirror-serving path stays gated regardless of the service query
-		// parameter. handleRequest dispatches on the path suffix before it
-		// looks at ?service=, so excluding these here would de-gate a request
-		// that still gets served from the mirror.
+		// Mirror-serving paths stay gated whatever ?service= says.
+		//
+		// handleRequest dispatches on the path suffix first, so excluding these would de-gate requests still served.
 		{name: "EnsureRefsWithReceivePackQuery", method: http.MethodPost, target: "/git/github.com/org/repo/ensure-refs?service=git-receive-pack",
 			path: "org/repo/ensure-refs", wantRepo: "org/repo", wantGate: true},
 		{name: "SnapshotWithReceivePackQuery", method: http.MethodGet, target: "/git/github.com/org/repo/snapshot.tar.zst?service=git-receive-pack",
@@ -108,8 +107,7 @@ func TestRepoPathForRequest(t *testing.T) {
 			repoPath, gated := repoPathForRequest(r, tt.path)
 			assert.Equal(t, tt.wantGate, gated)
 			assert.Equal(t, tt.wantRepo, repoPath)
-			// Substituting cachew's credentials and gating the client must
-			// never diverge.
+			// Substituting cachew's credentials and gating the client must never diverge.
 			assert.Equal(t, tt.wantGate, mayUseServiceCredentials(r, tt.path))
 		})
 	}
@@ -226,12 +224,10 @@ func TestProactiveUpstreamContactAllowed(t *testing.T) {
 	}
 }
 
-// TestPeriodicSnapshotJobsSkipAuthRequiredRepos pins the isolation the gate
-// exists for across every periodic job that would reach upstream: an
-// auth-required repository must not be contacted with cachew's own credentials
-// with no authorized client request driving it. The LFS job is the sharp case,
-// because "git lfs fetch" contacts the host from inside snapshot generation
-// rather than through a separable pre-fetch.
+// TestPeriodicSnapshotJobsSkipAuthRequiredRepos pins that periodic jobs never reach an auth-required upstream unprompted.
+//
+// cachew's own credentials need an authorized client request driving them. LFS is the sharp case, as "git lfs fetch"
+// contacts the host from inside snapshot generation, not a separable pre-fetch.
 func TestPeriodicSnapshotJobsSkipAuthRequiredRepos(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	manager, err := gitclone.NewManager(ctx, gitclone.Config{MirrorRoot: t.TempDir()}, nil)
@@ -251,11 +247,10 @@ func TestPeriodicSnapshotJobsSkipAuthRequiredRepos(t *testing.T) {
 
 	s.scheduleSnapshotJobs(repo)
 
-	// The mirror was never cloned, so a job that runs its body fails on the
-	// missing clone. The base job does exactly that: its gate suppresses only
-	// the pre-fetch, and generating the snapshot itself never leaves the
-	// mirror. The LFS job has nothing it can do without upstream, so the gate
-	// has to skip the whole job, which is what its clean return records.
+	// The mirror was never cloned, so a job that runs its body fails.
+	//
+	// The base job's gate suppresses only the pre-fetch, so it fails; the LFS job needs upstream, so its gate skips the
+	// whole job and it returns cleanly.
 	tests := []struct {
 		job     string
 		wantErr bool
@@ -276,11 +271,10 @@ func TestPeriodicSnapshotJobsSkipAuthRequiredRepos(t *testing.T) {
 	assert.Equal(t, 1, transport.calls, "each job probed upstream separately")
 }
 
-// TestDeniedRequestSchedulesNoUpstreamWork pins why submitFetch needs no
-// background-fetch gate of its own: authorizeServe runs ahead of every dispatch
-// in handleRequest, so a request that fails it never reaches the code that
-// could schedule a clone or a fetch. Adding the gate there instead would stop
-// authorized clients refreshing the private repositories they can read.
+// TestDeniedRequestSchedulesNoUpstreamWork pins why submitFetch needs no background-fetch gate of its own.
+//
+// authorizeServe runs before every dispatch, so denied requests never schedule a clone or fetch; a gate in submitFetch
+// would stop authorized clients refreshing private repositories they can read.
 func TestDeniedRequestSchedulesNoUpstreamWork(t *testing.T) {
 	tests := []struct {
 		name   string

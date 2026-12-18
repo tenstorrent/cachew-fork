@@ -65,8 +65,7 @@ func TestSubmitFetchKeepsOnePendingPerRepo(t *testing.T) {
 	}
 	assert.Equal(t, 1, len(sched.submitted()), "a burst of stale requests must queue one fetch")
 
-	// The fetch itself fails (there is no mirror on disk); what matters is that
-	// starting it frees the slot for one follow-up.
+	// The fetch fails (no mirror on disk); what matters is that starting it frees the slot for one follow-up.
 	_ = sched.submitted()[0](ctx) //nolint:errcheck
 	for range 5 {
 		s.submitFetch(repo)

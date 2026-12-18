@@ -1135,9 +1135,9 @@ func TestSetLocalSizeLimit(t *testing.T) {
 		{"NoAdjustableBackend", func(ctx context.Context, _ *cache.Disk) cache.Cache {
 			return newTiered(ctx, cache.NoOpCache())
 		}, false},
-		// Tiered satisfies SizeLimiter whatever is behind it, so a tier set with
-		// nothing adjustable must report failure rather than a silent no-op.
-		// The caller reserves budget based on that answer.
+		// With nothing adjustable, Tiered must report failure rather than a silent no-op.
+		//
+		// Tiered always satisfies SizeLimiter, and the caller reserves budget based on that answer.
 		{"MultipleTiersNoneAdjustable", func(ctx context.Context, _ *cache.Disk) cache.Cache {
 			return newTiered(ctx, cache.NoOpCache(), cache.NoOpCache())
 		}, false},
@@ -1166,10 +1166,10 @@ func TestSetLocalSizeLimit(t *testing.T) {
 	}
 }
 
-// A request above the backend's configured limit is capped, and the reported
-// limit must be the capped value. A caller dividing a shared budget derives the
-// other component's ceiling from it, and would otherwise hold back space the
-// cache can never use.
+// A request above the backend's configured limit is capped, and the capped value is reported.
+//
+// A caller dividing a shared budget derives the other component's ceiling from it, and would
+// otherwise hold back space the cache can never use.
 func TestSetLocalSizeLimitReportsCappedLimit(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "debug"})
 

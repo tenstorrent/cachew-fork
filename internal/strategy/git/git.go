@@ -90,27 +90,26 @@ type Config struct {
 // clonedDefaultTransport returns a private copy of a plain http.DefaultTransport.
 //
 // A wrapped default, such as cachewd's 429 backoff, is shared as is so git observes the same upstream cooldowns.
-func clonedDefaultTransport() http.RoundTripper {
+func clonedDefaultTransport() http.RoundTripper { //nolint:privatedoc // explains why a wrapped default is shared
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		return t.Clone()
 	}
 	return http.DefaultTransport
 }
 
-// Option customises a Strategy during New, before it issues any upstream
-// request.
+// Option customises a Strategy during New, before it issues any upstream request.
 type Option func(*Strategy)
 
 // WithHTTPTransport sets the transport backing the strategy's own HTTP client.
-// Unlike SetHTTPTransport it takes effect before New starts the background
-// warm-up, so a test can observe the warm-up's upstream requests.
+//
+// Unlike SetHTTPTransport it applies before New starts the warm-up, so a test can observe the warm-up's requests.
 func WithHTTPTransport(t http.RoundTripper) Option {
 	return func(s *Strategy) { s.transport.set(t) }
 }
 
-// swappableTransport delegates to a RoundTripper that can be replaced while
-// requests are in flight. The strategy's HTTP client and reverse proxy both
-// hold one, so SetHTTPTransport can redirect upstream traffic without racing
+// swappableTransport delegates to a RoundTripper that can be replaced while requests are in flight.
+//
+// The HTTP client and reverse proxy both hold one, so SetHTTPTransport can redirect upstream traffic without racing
 // the warm-up goroutine New starts.
 type swappableTransport struct {
 	delegate atomic.Pointer[http.RoundTripper]
@@ -168,9 +167,7 @@ type Strategy struct {
 	packThreads   *packThreadBudget // nil when pack-thread-budget is disabled
 }
 
-// validateAndDefaultConfig applies defaults and validates prerequisites (git,
-// and tar/pzstd when snapshots are enabled) that don't depend on any of New's
-// other dependencies.
+// validateAndDefaultConfig applies defaults and validates prerequisites that don't depend on New's other dependencies.
 func validateAndDefaultConfig(config Config) (Config, error) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return config, errors.New("git is required but not found in PATH")
@@ -184,11 +181,10 @@ func validateAndDefaultConfig(config Config) (Config, error) {
 	if config.IncrementalFetchTimeout < 0 {
 		return config, errors.Errorf("incremental-fetch-timeout must be positive, got %v", config.IncrementalFetchTimeout)
 	}
-	// A negative budget or floor disables both components instead of limiting
-	// either: a negative floor lifts the mirror ceiling above the whole budget,
-	// and the cache is then given an allowance SetSizeLimit refuses. A budget
-	// that is never measured is equally unenforced, because enforcement only
-	// runs on the storage scan.
+	// A negative budget or floor would silently disable enforcement instead of limiting anything.
+	//
+	// A negative floor lifts the mirror ceiling above the budget and gives the cache an allowance SetSizeLimit refuses.
+	// An unmeasured budget is equally unenforced, because enforcement only runs on the storage scan.
 	if config.StorageLimitMB < 0 {
 		return config, errors.Errorf("storage-limit-mb must not be negative, got %d", config.StorageLimitMB)
 	}
@@ -251,10 +247,8 @@ func New(
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create clone manager")
 	}
-	for _, dir := range []string{".spools", ".snapshots", ".snapshot-spools"} {
-		if err := os.RemoveAll(filepath.Join(cloneManager.Config().MirrorRoot, dir)); err != nil {
-			return nil, errors.Wrapf(err, "clean up stale %s", dir)
-		}
+	if err := removeStaleWorkDirs(cloneManager.Config().MirrorRoot); err != nil {
+		return nil, err
 	}
 
 	scheduler, err := schedulerProvider()
@@ -264,13 +258,10 @@ func New(
 
 	m := newGitMetrics(ctx, config, logger)
 
-	// The strategy owns its transport rather than sharing http.DefaultClient's,
-	// so swapping it cannot leak onto every other user of the process-wide
-	// default. When the strategy also owns its Authorizer, the probes go through
-	// the same transport, so redirecting it redirects them too. cachewd instead
-	// passes one Authorizer to every strategy that authorizes repository reads,
-	// so a repository reached through the git routes, the object API and the
-	// module proxy is probed for visibility once, not once per entry point.
+	// An owned transport means swapping it cannot leak onto other users of http.DefaultClient's.
+	//
+	// An owned Authorizer probes through it too. cachewd instead shares one Authorizer across strategies, so a repo
+	// reached via git routes, the object API and the module proxy is probed for visibility once, not per entry point.
 	transport := newSwappableTransport(clonedDefaultTransport())
 	if authz == nil {
 		authz = repoauthz.NewAuthorizer(&http.Client{Transport: transfer.NewTransport(transport, "git")}, 0)
@@ -305,47 +296,15 @@ func New(
 	for _, opt := range opts {
 		opt(s)
 	}
-	// Started here, not after warm-up: warm-up (mirror discovery, one
-	// `git config` per mirror) can take a while on a large mirror set, and
-	// cachew_storage_* should not be absent from Prometheus for that whole
-	// window. Its first scan undercounts, because warm-up has not yet
-	// populated cloneManager, so the sampler scans again as soon as warm-up
-	// closes s.warmed rather than reporting no mirrors until its next tick.
+	// Started before warm-up so cachew_storage_* is not absent from Prometheus while a large mirror set warms.
+	//
+	// Its first scan undercounts because warm-up has not populated cloneManager, so the sampler rescans as soon as
+	// s.warmed closes rather than reporting no mirrors until its next tick.
 	s.scheduleStorageSampler()
 	// Warm up in the background so the HTTP listener and /_liveness come up immediately.
 	//
 	// /_readiness gates on Ready(), so the load balancer holds traffic until warming completes.
-	go func() {
-		warmCtx := context.WithoutCancel(ctx)
-		// Only snapshot jobs need coordination, so with snapshots disabled, warm immediately.
-		if s.config.SnapshotInterval > 0 {
-			// Wait for SetMetadataStore so snapshot jobs never run before cross-replica coordination exists.
-			//
-			// config.Load wires every MetadataConsumer immediately after construction.
-			select {
-			case <-s.metadataWired:
-			case <-ctx.Done():
-				return
-			}
-			// Sync coordination state first so early claim decisions don't see an empty local view.
-			//
-			// Bounded and fail-open (coordination is advisory) so a slow metadata backend can't wedge readiness.
-			primeCtx, cancel := context.WithTimeout(warmCtx, time.Minute)
-			if err := s.snapshotCoord.Load().Prime(primeCtx); err != nil {
-				logger.WarnContext(warmCtx, "Failed to prime snapshot coordination state", "error", err)
-			}
-			cancel()
-		}
-		if err := s.warmExistingRepos(warmCtx); err != nil {
-			logger.WarnContext(warmCtx, "Failed to warm existing repos", "error", err)
-		}
-		// After warm-up so the evictor sees every discovered mirror rather
-		// than an empty map.
-		s.scheduleIdleMirrorEvictor()
-		s.ready.Store(true)
-		close(s.warmed)
-		logger.InfoContext(warmCtx, "Git strategy ready")
-	}()
+	go s.warmUp(ctx)
 
 	s.proxy = s.newUpstreamProxy(transport)
 
@@ -357,6 +316,47 @@ func New(
 		"incremental_fetch_timeout", config.IncrementalFetchTimeout, "pack_thread_budget", config.PackThreadBudget)
 
 	return s, nil
+}
+
+func (s *Strategy) warmUp(ctx context.Context) {
+	logger := logging.FromContext(ctx)
+	warmCtx := context.WithoutCancel(ctx)
+	// Only snapshot jobs need coordination, so with snapshots disabled, warm immediately.
+	if s.config.SnapshotInterval > 0 {
+		// Wait for SetMetadataStore so snapshot jobs never run before cross-replica coordination exists.
+		//
+		// config.Load wires every MetadataConsumer immediately after construction.
+		select {
+		case <-s.metadataWired:
+		case <-ctx.Done():
+			return
+		}
+		// Sync coordination state first so early claim decisions don't see an empty local view.
+		//
+		// Bounded and fail-open (coordination is advisory) so a slow metadata backend can't wedge readiness.
+		primeCtx, cancel := context.WithTimeout(warmCtx, time.Minute)
+		if err := s.snapshotCoord.Load().Prime(primeCtx); err != nil {
+			logger.WarnContext(warmCtx, "Failed to prime snapshot coordination state", "error", err)
+		}
+		cancel()
+	}
+	if err := s.warmExistingRepos(warmCtx); err != nil {
+		logger.WarnContext(warmCtx, "Failed to warm existing repos", "error", err)
+	}
+	// After warm-up so the evictor sees every discovered mirror rather than an empty map.
+	s.scheduleIdleMirrorEvictor()
+	s.ready.Store(true)
+	close(s.warmed)
+	logger.InfoContext(warmCtx, "Git strategy ready")
+}
+
+func removeStaleWorkDirs(mirrorRoot string) error {
+	for _, dir := range []string{".spools", ".snapshots", ".snapshot-spools"} {
+		if err := os.RemoveAll(filepath.Join(mirrorRoot, dir)); err != nil {
+			return errors.Wrapf(err, "clean up stale %s", dir)
+		}
+	}
+	return nil
 }
 
 func gitLFSVersionSupported(output []byte) bool {
@@ -427,9 +427,9 @@ func (s *Strategy) warmExistingRepos(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "discover existing clones")
 	}
-	// Warm-up failures are soft and scoped to one mirror: maintenance is local work
-	// that a mirror we could not fetch still needs, and a mirror we cannot reach
-	// says nothing about the mirrors after it.
+	// Warm-up failures are soft and scoped to one mirror.
+	//
+	// An unfetchable mirror still needs local maintenance, and one unreachable mirror says nothing about the rest.
 	for _, repo := range existing {
 		if err := s.startupFetch(ctx, repo); err != nil {
 			logger.ErrorContext(ctx, "Startup fetch failed for existing repo", "upstream", repo.UpstreamURL(),
@@ -484,9 +484,7 @@ func (s *Strategy) scheduleMaintenanceJobs(repo *gitclone.Repository) {
 	}
 }
 
-// maintenanceJobIDs are the periodic jobs scheduleMaintenanceJobs registers per
-// repository, and so the set that must be cancelled before its mirror is
-// deleted.
+// maintenanceJobIDs are the periodic jobs scheduleMaintenanceJobs registers, and must cancel before mirror deletion.
 //
 //nolint:gochecknoglobals // fixed job identifiers, not configuration
 var maintenanceJobIDs = []string{
@@ -497,20 +495,11 @@ var maintenanceJobIDs = []string{
 	pruneJobID,
 }
 
-// cancelMaintenanceJobs stops repo's periodic maintenance chains and, if a
-// startup-maintenance pass is still queued for it and has not started, cancels
-// that too and reports it. Without this a pass queued but not yet running
-// survives eviction's own cancellation (it is not one of maintenanceJobIDs, and
-// QueueActive only reports work that is executing, not merely queued), so a
-// constrained worker pool can leave it pending on a queue eviction judges idle
-// and let it later run against the mirror's now-deleted path. A pass already
-// running is left alone: eviction checks QueueActive right after this call and
-// backs off while it is still in flight.
+// cancelMaintenanceJobs stops repo's maintenance chains and cancels a queued, unstarted startup pass, reporting it.
 //
-// Callers that back off from evicting the repo after calling this must
-// reschedule the startup pass (via scheduleStartupMaintenance) when this
-// returns true, or the cancelled pass is lost rather than merely deferred.
-func (s *Strategy) cancelMaintenanceJobs(repo *gitclone.Repository) bool {
+// QueueActive misses queued work, so that pass would otherwise run against the evicted mirror's deleted path.
+// Callers that then back off from evicting must reschedule it when this returns true, or the pass is lost.
+func (s *Strategy) cancelMaintenanceJobs(repo *gitclone.Repository) bool { //nolint:privatedoc // documents an eviction hazard and caller contract
 	upstream := repo.UpstreamURL()
 	s.snapshotJobsScheduled.Delete(upstream)
 	s.repackJobsScheduled.Delete(upstream)
@@ -524,11 +513,10 @@ func (s *Strategy) cancelMaintenanceJobs(repo *gitclone.Repository) bool {
 	return false
 }
 
-// scheduleIdleMirrorEvictor registers the single process-wide job that deletes
-// mirrors nothing has requested for mirror-ttl. It is one job rather than one
-// per repository so that evicting a repository cannot leave its own evictor
-// chain behind.
-func (s *Strategy) scheduleIdleMirrorEvictor() {
+// scheduleIdleMirrorEvictor registers one process-wide job that deletes mirrors unrequested for mirror-ttl.
+//
+// It is not per repository so that evicting a repository cannot leave its own evictor chain behind.
+func (s *Strategy) scheduleIdleMirrorEvictor() { //nolint:privatedoc // explains why the evictor is process-wide
 	cfg := s.cloneManager.Config()
 	if cfg.MirrorTTL <= 0 {
 		return
@@ -547,9 +535,9 @@ func (s *Strategy) evictIdleMirrors(ctx context.Context, ttl time.Duration) erro
 		if _, preparing := s.mirrorPreparations.Load(upstream); preparing {
 			continue
 		}
-		// Stop the maintenance chains before deleting, so nothing re-arms
-		// against a missing directory. If eviction then declines, the next
-		// request for this repository reschedules them.
+		// Stop the maintenance chains before deleting, so nothing re-arms against a missing directory.
+		//
+		// If eviction then declines, the next request for this repository reschedules them.
 		startupPending := s.cancelMaintenanceJobs(repo)
 		if s.scheduler.QueueActive(upstream) {
 			logger.InfoContext(ctx, "Skipping eviction, repository busy", "upstream", upstream)
@@ -559,8 +547,7 @@ func (s *Strategy) evictIdleMirrors(ctx context.Context, ttl time.Duration) erro
 			}
 			continue
 		}
-		// Measured before eviction, because afterwards the directory is gone. A
-		// failure here only costs the byte count on the metric.
+		// Measured before eviction removes the directory; a failure only costs the metric's byte count.
 		size, sizeErr := dirSizeBytes(repo.Path())
 		if sizeErr != nil {
 			size = 0
@@ -584,11 +571,10 @@ func (s *Strategy) evictIdleMirrors(ctx context.Context, ttl time.Duration) erro
 	return nil
 }
 
-// SetHTTPTransport overrides the HTTP transport used for the strategy's own
-// upstream requests — the reverse proxy and, when the strategy owns its
-// Authorizer, the visibility probes. It touches only this Strategy's client, so
-// it cannot disturb other strategies or http.DefaultClient. Intended for
-// testing; safe to call while the strategy is serving.
+// SetHTTPTransport overrides the transport for the reverse proxy and, if owned, the Authorizer's visibility probes.
+//
+// It touches only this Strategy's client, not other strategies or http.DefaultClient. Intended for testing; safe to
+// call while serving.
 func (s *Strategy) SetHTTPTransport(t http.RoundTripper) {
 	s.transport.set(t)
 }
@@ -604,8 +590,7 @@ func (s *Strategy) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	logger.DebugContext(ctx, "Git request", "method", r.Method, "host", host, "path", pathValue)
 
-	// Both of the checks below run before any dispatch, so no serve path can be
-	// added later that silently bypasses either one.
+	// Both checks run before any dispatch, so no serve path added later can silently bypass either.
 	if err := validateRepoTarget(host, pathValue); err != nil {
 		logger.WarnContext(ctx, "Rejecting git request target", "error", err, "host", host, "path", pathValue)
 		http.Error(w, "invalid repository path", http.StatusBadRequest)
@@ -681,10 +666,9 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 		return
 	}
 
-	// Only incremental pull-through buffers and parses upload-pack bodies, so the
-	// body cap belongs behind the same kill switch: with incremental disabled the
-	// body streams straight through and a legitimately large one must not start
-	// failing with 413.
+	// Only incremental pull-through buffers upload-pack bodies, so the cap shares its kill switch.
+	//
+	// With incremental disabled the body streams straight through and a legitimately large one must not fail with 413.
 	if s.config.IncrementalPullthrough && isUploadPackPost(r, pathValue) &&
 		r.Body != nil && r.Body != http.NoBody {
 		r.Body = http.MaxBytesReader(w, r.Body, 2*uploadPackParseLimit)
@@ -699,12 +683,11 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 		}
 	}
 
-	// Hold an admission reservation for the whole request. The upload-pack path
-	// below takes no lock, so this is what stops the idle evictor deleting the
-	// mirror out from under a clone that is already streaming.
+	// Hold an admission reservation for the whole request.
+	//
+	// The upload-pack path takes no lock, so this stops the idle evictor deleting the mirror under a streaming clone.
 	if !repo.BeginServe() {
-		// The mirror is being evicted. Forwarding upstream is always correct,
-		// and the next request re-clones.
+		// The mirror is being evicted; forwarding upstream is always correct, and the next request re-clones.
 		s.forwardToUpstream(w, r, host, pathValue)
 		return
 	}
@@ -752,11 +735,10 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 	}
 }
 
-// handleRefDiscovery forwards a request that resolves refs by name to upstream
-// when the refs it asks about are behind, and reports whether it did. Requests
-// that name no refs are left to the mirror: a protocol v2 info/refs only
-// advertises capabilities, and a fetch by object ID is checked against the
-// mirror's objects by the incremental path instead.
+// handleRefDiscovery forwards a ref-by-name request upstream when those refs are behind, reporting whether it did.
+//
+// Requests that name no refs are left to the mirror: v2 info/refs only advertises capabilities, and a fetch by
+// object ID is checked against the mirror's objects by the incremental path instead.
 func (s *Strategy) handleRefDiscovery(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository, host, pathValue string, isInfoRefs bool) (bool, error) {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
@@ -789,11 +771,10 @@ func (s *Strategy) handleRefDiscovery(w http.ResponseWriter, r *http.Request, re
 	return true, nil
 }
 
-// refreshInBackground schedules a fetch if the mirror's branches are behind
-// upstream, without holding up the request. Requests that never resolve a ref
-// by name still signal that a repository is in use, and keeping its mirror
-// current is what lets later fetches by object ID be served locally.
-func (s *Strategy) refreshInBackground(ctx context.Context, repo *gitclone.Repository) {
+// refreshInBackground schedules a fetch if the mirror's branches are behind upstream, without holding up the request.
+//
+// Requests that resolve no ref still signal use, and a current mirror lets later fetches by object ID be served locally.
+func (s *Strategy) refreshInBackground(ctx context.Context, repo *gitclone.Repository) { //nolint:privatedoc // explains why ref-less requests trigger a refresh
 	ctx = context.WithoutCancel(ctx)
 	go func() {
 		stale, err := s.checkRefsStale(ctx, repo, nil)
@@ -810,8 +791,7 @@ func (s *Strategy) refreshInBackground(ctx context.Context, repo *gitclone.Repos
 
 func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository, host, pathValue string, isInfoRefs bool) error {
 	ctx := r.Context()
-	// Started at handler entry so the incremental duration metric covers the whole
-	// latency this handler adds on the request path.
+	// Started at handler entry so the incremental duration metric covers all the latency this handler adds.
 	incrementalStart := time.Now()
 
 	if handled, err := s.handleRefDiscovery(w, r, repo, host, pathValue, isInfoRefs); handled || err != nil {
@@ -828,20 +808,16 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 		return err
 	}
 
-	// incrementalParse has no side effects, so wants are computed even when the
-	// feature is off. That lets the eligibility metric below cover
-	// config-disabled traffic.
+	// Wants are computed even when the feature is off, so the eligibility metric covers config-disabled traffic.
 	wants, wantRefs := incrementalParse(r, pathValue, bodyBytes)
-	// Use host/repoPath (matching sibling git metrics) rather than the full
-	// upstream URL so the repository attribute joins across metrics.
+	// host/repoPath rather than the full upstream URL, so the repository attribute joins across git metrics.
 	incrementalRepo := host + "/" + ExtractRepoPath(pathValue)
 	if isUploadPackPost(r, pathValue) {
 		s.metrics.recordIncrementalEligible(ctx, len(wants) > 0, incrementalRepo)
 	}
-	// Outcome metrics are recorded only once the serve outcome is known: a request
-	// the incremental path cleared can still end as a full upstream passthrough on
-	// "not our ref", which must not count as a local_hit or fetched success.
-	// incrementalOutcome stays empty when incremental did not run.
+	// Outcome metrics wait for the serve outcome, as a cleared request can still pass through on "not our ref".
+	//
+	// That must not count as a local_hit or fetched success. incrementalOutcome stays empty when incremental did not run.
 	var (
 		incrementalOutcome  string
 		incrementalDuration time.Duration
@@ -851,14 +827,10 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 		s.metrics.recordIncrementalFetchDuration(ctx, outcome, incrementalRepo, incrementalDuration)
 	}
 
-	// A want-ref body asks the mirror to resolve ref names locally. Mirrors do not
-	// advertise ref-in-want, so their upload-pack cannot serve such a body at all.
-	// Forwarding is also safer: local ref-name resolution can serve a stale tip and
-	// regress the client's FETCH_HEAD, and nothing on this path proves the mirror's
-	// refs are current.
+	// Mirrors do not advertise ref-in-want, so their upload-pack cannot serve a want-ref body.
 	//
-	// Not gated on IncrementalPullthrough: what the mirror advertises comes from
-	// its on-disk config, not the flag.
+	// Local resolution could also serve a stale tip and regress FETCH_HEAD. Not gated on IncrementalPullthrough,
+	// because what the mirror advertises comes from its on-disk config, not the flag.
 	if wantRefs {
 		logging.FromContext(ctx).InfoContext(ctx, "Forwarding want-ref request: mirror does not serve ref-in-want", "path", pathValue)
 		s.forwardWithBody(w, r, host, pathValue, bodyBytes)
@@ -867,16 +839,14 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 
 	if s.config.IncrementalPullthrough && len(wants) > 0 {
 		outcome, herr := s.ensureWantsAvailable(ctx, repo, wants)
-		// The incremental latency ends with the fetch, so capture the duration here
-		// even though the outcome is recorded after the local serve.
+		// The incremental latency ends with the fetch, even though the outcome is recorded after the local serve.
 		incrementalOutcome, incrementalDuration = outcome, time.Since(incrementalStart)
 		if herr != nil || outcome == incrementalFallbackMissing {
 			logging.FromContext(ctx).InfoContext(ctx, "Incremental pull-through falling back to upstream",
 				"outcome", outcome, "error", herr, "path", pathValue)
-			// A fetch failure (or a client disconnect before the verified retry)
-			// leaves the mirror cold; kick a background catch-up so subsequent
-			// requests do not each pay the synchronous timeout. The forced
-			// variant is required because the failed attempt itself satisfies
+			// A failed fetch or early disconnect leaves the mirror cold, so catch up in the background.
+			//
+			// Otherwise every later request pays the synchronous timeout. Forced because the failed attempt satisfies
 			// NeedsFetch's cooldown.
 			if outcome == incrementalFallbackFetchFailed || outcome == incrementalClientGone {
 				s.submitFetchForce(repo)
@@ -900,19 +870,17 @@ func (s *Strategy) serveReadyRepo(w http.ResponseWriter, r *http.Request, repo *
 	return nil
 }
 
-// serveAfterBackendRepair repairs the mirror for the reason the local serve fell
-// back, then re-serves from it. It reports whether the response reached the
-// client; false means the caller must forward upstream.
+// serveAfterBackendRepair repairs the mirror for the local serve's fallback reason, then re-serves from it.
+//
+// It reports whether the response reached the client; false means the caller must forward upstream.
 func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository,
 	fallback backendFallback, pathValue string, bodyBytes []byte, incremental bool) bool {
 	ctx := r.Context()
 	logger := logging.FromContext(ctx)
 
-	// A stale commit-graph is an index fault rather than a missing object, so
-	// fetching cannot fix it: the fetch leaves the graph naming the commits the
-	// prune deleted. Rewrite the graph and re-serve before falling back, since a
-	// full upstream passthrough would otherwise be paid on every request until
-	// something else happened to rewrite the graph.
+	// A stale commit-graph is an index fault that fetching cannot fix, so rewrite it and re-serve.
+	//
+	// Otherwise every request pays a full upstream passthrough until something else happens to rewrite the graph.
 	if fallback == backendStaleCommitGraph {
 		if err := s.rewriteCommitGraph(ctx, repo); err != nil {
 			logger.WarnContext(ctx, "Commit-graph rewrite after serve failure failed, forwarding to upstream",
@@ -942,8 +910,6 @@ func (s *Strategy) serveAfterBackendRepair(w http.ResponseWriter, r *http.Reques
 	return false
 }
 
-// reserveFromBackend replays the buffered request body and serves from the
-// mirror again, reporting whether the response reached the client.
 func (s *Strategy) reserveFromBackend(w http.ResponseWriter, r *http.Request, repo *gitclone.Repository,
 	bodyBytes []byte, incremental bool) bool {
 	if bodyBytes != nil {
@@ -964,16 +930,12 @@ func bufferRequestBody(r *http.Request) ([]byte, error) {
 	return body, nil
 }
 
-// replayRequestBody replaces r.Body with a fresh reader over bodyBytes so the
-// request can be re-served (local backend or upstream forward) after buffering
-// consumed the body.
 func replayRequestBody(r *http.Request, bodyBytes []byte) {
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	r.ContentLength = int64(len(bodyBytes))
 	r.TransferEncoding = nil
 }
 
-// forwardWithBody replays bodyBytes onto r (when non-nil) and forwards to upstream.
 func (s *Strategy) forwardWithBody(w http.ResponseWriter, r *http.Request, host, pathValue string, bodyBytes []byte) {
 	if bodyBytes != nil {
 		replayRequestBody(r, bodyBytes)
@@ -1098,10 +1060,8 @@ func isGitRequest(pathValue string) bool {
 		strings.HasSuffix(pathValue, "/git-upload-pack")
 }
 
-// gitRequestType labels the two smart-HTTP endpoints served locally. Only ever
-// called for a path isGitRequest accepted, so anything that is not ref
-// discovery is negotiation.
-func gitRequestType(pathValue string) string {
+// gitRequestType labels a path isGitRequest accepted, so anything that is not ref discovery is negotiation.
+func gitRequestType(pathValue string) string { //nolint:privatedoc // documents the isGitRequest precondition
 	if strings.HasSuffix(pathValue, "/info/refs") {
 		return "info-refs"
 	}
@@ -1293,14 +1253,10 @@ func (s *Strategy) tryRestoreSnapshot(ctx context.Context, repo *gitclone.Reposi
 	return nil
 }
 
-// submitFetch schedules a background fetch when the mirror may be behind
-// upstream and a fetch cooldown has expired.
+// submitFetch schedules a background fetch when the mirror may be behind upstream and a fetch cooldown has expired.
 //
-// The scheduler neither dedupes queued jobs nor runs two jobs from one queue at
-// once, so pendingFetches keeps at most one fetch waiting per repository. The
-// marker is cleared when the job starts rather than when it ends, so a request
-// arriving during a fetch can still queue the one follow-up that picks up what
-// that fetch missed.
+// The scheduler does not dedupe, so pendingFetches keeps one fetch waiting per repo. It clears when the job starts, so
+// a request arriving mid-fetch can still queue the follow-up that picks up what that fetch missed.
 func (s *Strategy) submitFetch(repo *gitclone.Repository) {
 	interval := s.cloneManager.Config().RefCheckInterval
 	if !repo.NeedsFetch(interval) {
@@ -1310,18 +1266,16 @@ func (s *Strategy) submitFetch(repo *gitclone.Repository) {
 	if _, pending := s.pendingFetches.LoadOrStore(key, struct{}{}); pending {
 		return
 	}
-	// Use a separate queue from snapshot/repack so fetches are not serialized
-	// behind long-running jobs on the same upstream URL queue.
+	// A separate queue so fetches are not serialized behind long-running snapshot/repack jobs on the upstream's queue.
 	s.scheduler.Submit(key+"/fetch", "fetch", func(ctx context.Context) error {
 		s.pendingFetches.Delete(key)
 		// Another fetch may have finished while this one waited in the queue.
 		if !repo.NeedsFetch(interval) {
 			return nil
 		}
-		// Backoff applies even though the request that triggered this was
-		// authorized: while upstream is failing, clients are already being
-		// forwarded upstream for correctness, so retrying per request only
-		// adds load.
+		// Backoff applies even to authorized requests.
+		//
+		// While upstream is failing clients are already forwarded upstream, so retrying per request only adds load.
 		if !s.fetchBackoffElapsed(ctx, repo) {
 			return nil
 		}
@@ -1329,22 +1283,11 @@ func (s *Strategy) submitFetch(repo *gitclone.Repository) {
 	})
 }
 
-// submitFetchForce schedules a background fetch even when the fetch cooldown has
-// not expired. Recovery paths need this: executeFetch stamps the attempt before
-// the network call, so a fetch that has just failed already satisfies
-// NeedsFetch's cooldown, and submitFetch would then do nothing just when the
-// mirror needs to catch up.
+// submitFetchForce schedules a background fetch even within the cooldown, which a just-failed fetch has already reset.
 //
-// The scheduler neither dedupes queued jobs nor runs two jobs from one queue
-// concurrently, so the fetch semaphore cannot collapse duplicates that are only
-// queued. forcedFetches keeps at most one forced fetch pending per repository,
-// bounding a burst of failing requests to a single catch-up.
-//
-// The job fetches verified rather than coalescing: a coalescing fetch that
-// merely waits on a non-fetching semaphore holder, such as a snapshot tar,
-// returns success without contacting upstream, which would clear forcedFetches
-// and leave the mirror exactly as cold as the failure that queued the job.
-func (s *Strategy) submitFetchForce(repo *gitclone.Repository) {
+// forcedFetches bounds a burst of failing requests to one catch-up, as the scheduler does not dedupe. It fetches
+// verified because coalescing onto a non-fetching holder (e.g. a snapshot tar) succeeds without contacting upstream.
+func (s *Strategy) submitFetchForce(repo *gitclone.Repository) { //nolint:privatedoc // explains the cooldown bypass, dedupe and verified fetch
 	key := repo.UpstreamURL()
 	if _, pending := s.forcedFetches.LoadOrStore(key, struct{}{}); pending {
 		return
@@ -1369,13 +1312,10 @@ func (s *Strategy) doFetch(ctx context.Context, repo *gitclone.Repository) error
 	return s.fetchMirror(ctx, repo, repo.Fetch, "background")
 }
 
-// doFetchReporting is doFetch plus a flag reporting whether this call ran a git
-// fetch (true) or coalesced onto another semaphore holder (false), so the
-// incremental path can skip a redundant verified fetch after a real one.
-// Operation metrics and the success log are recorded only for a real fetch; a
-// coalesce wait must not inflate the request-path fetch SLO, and that holds for
-// failures too: a coalesce wait can end in error without ever contacting
-// upstream, so only an attempted fetch records an error.
+// doFetchReporting is doFetch plus whether this call ran a git fetch rather than coalescing onto another holder.
+//
+// The incremental path uses it to skip a redundant verified fetch. Only a real fetch records metrics and logs, so
+// coalesce waits, which may fail without contacting upstream, don't skew the request-path fetch SLO.
 func (s *Strategy) doFetchReporting(ctx context.Context, repo *gitclone.Repository) (fetched bool, returnErr error) {
 	ctx, span := tracer.Start(ctx, "git.fetch",
 		trace.WithAttributes(
@@ -1410,10 +1350,9 @@ func (s *Strategy) doFetchReporting(ctx context.Context, repo *gitclone.Reposito
 	return true, nil
 }
 
-// doFetchVerifiedIfAbsent waits for the fetch semaphore and runs a git fetch only
-// when wants are still missing after the coalescing attempt. As with
-// doFetchReporting, only a call that actually ran a fetch records an operation
-// metric; giving up while waiting for the semaphore never contacted upstream.
+// doFetchVerifiedIfAbsent waits for the fetch semaphore and fetches only if wants are still missing.
+//
+// As with doFetchReporting, only a call that actually ran a fetch records an operation metric.
 func (s *Strategy) doFetchVerifiedIfAbsent(ctx context.Context, repo *gitclone.Repository, wants []string) (returnErr error) {
 	ctx, span := tracer.Start(ctx, "git.fetch",
 		trace.WithAttributes(
@@ -1448,10 +1387,10 @@ func (s *Strategy) doFetchVerifiedIfAbsent(ctx context.Context, repo *gitclone.R
 	return nil
 }
 
-// doFetchVerified is doFetch minus fetch coalescing: nil guarantees this call
-// ran a successful git fetch, so the caller can assert upstream state. trigger
-// is "incremental" when invoked from the request path and "background" otherwise.
-func (s *Strategy) doFetchVerified(ctx context.Context, repo *gitclone.Repository, trigger string) error {
+// doFetchVerified is doFetch minus coalescing: nil guarantees this call ran a successful fetch.
+//
+// Callers rely on that to assert upstream state.
+func (s *Strategy) doFetchVerified(ctx context.Context, repo *gitclone.Repository, trigger string) error { //nolint:privatedoc // documents the no-coalescing guarantee
 	return s.fetchMirror(ctx, repo, repo.FetchVerified, trigger)
 }
 

@@ -16,13 +16,12 @@ import (
 
 func IsGitRequest(pathValue string) bool { return isGitRequest(pathValue) }
 
-// IsStaleCommitGraphError exposes the stderr matcher so tests can pin the exact
-// wording git emits for a commit-graph naming a pruned commit.
+// IsStaleCommitGraphError exposes the stderr matcher so tests can pin git's stale commit-graph wording.
 func IsStaleCommitGraphError(stderr string) bool { return isStaleCommitGraphError(stderr) }
 
-// SetServiceToken installs a stand-in for cachew's own GitHub App credentials,
-// so tests can observe which upstream requests they are attached to without a
-// real GitHub App.
+// SetServiceToken installs a stand-in for cachew's GitHub App credentials.
+//
+// Tests use it to observe which upstream requests carry them without a real GitHub App.
 func (s *Strategy) SetServiceToken(resolve func(ctx context.Context, org string) (string, error)) {
 	s.serviceToken = func(ctx context.Context, org string) (string, string, error) {
 		token, err := resolve(ctx, org)
@@ -40,12 +39,10 @@ func (s *Strategy) GenerateAndUploadMirrorSnapshot(ctx context.Context, repo *gi
 	return err
 }
 
-// SnapshotExcludePatterns exposes the mirror snapshot exclusions so tests can
-// assert which derived state is kept out of a tarball.
+// SnapshotExcludePatterns exposes the mirror snapshot exclusions so tests can check what a tarball omits.
 func SnapshotExcludePatterns(gitDir string) []string { return snapshotExcludePatterns(gitDir) }
 
-// PruneJob runs the prune job (including the commit-graph repair it performs) so
-// tests can assert what a scheduled prune leaves behind.
+// PruneJob runs the prune job, including its commit-graph repair, as a scheduled prune would.
 func (s *Strategy) PruneJob(ctx context.Context, repo *gitclone.Repository) error {
 	return s.prune(ctx, repo, triggerBackground)
 }

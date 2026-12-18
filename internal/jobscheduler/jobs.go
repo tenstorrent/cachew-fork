@@ -53,29 +53,22 @@ type Scheduler interface {
 	TrySubmit(queue, id string, maxQueued int, run func(ctx context.Context) error) bool
 	// SubmitPeriodicJob submits a job to the queue that runs immediately, and then periodically after the interval.
 	//
-	// Jobs run concurrently across queues, but never within a queue.
-	//
-	// Registration is idempotent per (queue, id): a second call while the first
-	// chain is still live is a no-op rather than a second chain. Callers such as
-	// the git strategy re-register the same maintenance jobs from several code
-	// paths for the same repository, and without this each registration would
-	// add an independent self-re-arming chain, multiplying the job's real rate.
+	// Jobs run concurrently across queues, never within one. Registration is idempotent per (queue, id) while the chain is
+	// live, since callers re-register from several paths and extra chains would multiply the job's rate.
 	SubmitPeriodicJob(queue, id string, interval time.Duration, run func(ctx context.Context) error)
-	// SubmitPeriodicJobAfter is [Scheduler.SubmitPeriodicJob] with the first
-	// run held back by initialDelay instead of firing immediately. Use it for
-	// jobs expensive enough that having every registration of them run at once
-	// on startup is itself a problem. The delay applies only when the job has
-	// no recorded last run; a job that already has one keeps waiting out the
-	// remainder of its interval as usual.
+	// SubmitPeriodicJobAfter is [Scheduler.SubmitPeriodicJob] with the first run held back by initialDelay.
+	//
+	// Use it for jobs too expensive to all run at once on startup. The delay applies only when the job has no recorded
+	// last run; otherwise it waits out the rest of its interval as usual.
 	SubmitPeriodicJobAfter(queue, id string, initialDelay, interval time.Duration, run func(ctx context.Context) error)
-	// CancelPeriodicJob stops the periodic chain for (queue, id) and drops any
-	// pending run of it that has not started yet. A run already in progress is
-	// left to finish. Cancelling a job that is not registered is a no-op, and a
-	// later SubmitPeriodicJob for the same key starts a fresh chain.
+	// CancelPeriodicJob stops the periodic chain for (queue, id) and drops any pending run not yet started.
+	//
+	// A run in progress is left to finish. Cancelling an unregistered job is a no-op; a later
+	// SubmitPeriodicJob for the key starts a fresh chain.
 	CancelPeriodicJob(queue, id string)
-	// QueueActive reports whether the queue currently has a job executing. Use
-	// it after CancelPeriodicJob to tell "no more runs will start" apart from
-	// "no run is happening right now".
+	// QueueActive reports whether the queue currently has a job executing.
+	//
+	// Use it after CancelPeriodicJob to tell "no more runs will start" apart from "no run is happening now".
 	QueueActive(queue string) bool
 }
 
@@ -132,10 +125,9 @@ type RootScheduler struct {
 	// drain is closed by Drain so intake stops while workers keep running.
 	drain chan struct{}
 	// periodic maps the key of each live periodic chain to its generation.
-	// Presence means "a chain owns this key"; the generation lets a chain that
-	// was cancelled and then re-registered distinguish its own timers from
-	// those of the previous incarnation, so a straggler timer from the old
-	// chain exits instead of resurrecting it.
+	//
+	// The generation lets a re-registered chain tell its timers from a cancelled predecessor's, so a straggler timer
+	// from the old chain exits instead of resurrecting it.
 	periodic    map[string]uint64
 	periodicSeq uint64
 	wg          sync.WaitGroup
@@ -295,9 +287,7 @@ func (q *RootScheduler) submitPeriodic(queue, id string, initialDelay, interval 
 	key := jobKey(queue, id)
 	q.lock.Lock()
 	if _, live := q.periodic[key]; live {
-		// A chain already owns this key. Registering again would create a
-		// second self-re-arming chain that serialises against the first but
-		// doubles its rate, so leave the existing one alone.
+		// A second chain would serialise against the live one but double its rate, so leave it alone.
 		q.lock.Unlock()
 		return
 	}
@@ -308,14 +298,10 @@ func (q *RootScheduler) submitPeriodic(queue, id string, initialDelay, interval 
 	q.armPeriodic(queue, id, key, gen, initialDelay, interval, run)
 }
 
-// armPeriodic schedules one firing of a periodic chain and, once it has run,
-// the timer for the next. It is separate from SubmitPeriodicJob because the
-// re-arm must not go back through that function's idempotency check: the chain
-// still owns its key while re-arming, so routing the re-arm through the public
-// entry point would make it a no-op and the chain would stop after one run.
+// armPeriodic schedules one firing of a periodic chain and, once it has run, the timer for the next.
 //
-// initialDelay only applies to a job with no recorded last run, and so is
-// passed as zero when re-arming.
+// Re-arming bypasses SubmitPeriodicJob's idempotency check, which would see the chain's own key and stop it after one
+// run. initialDelay applies only to a job with no recorded last run, so it is zero when re-arming.
 func (q *RootScheduler) armPeriodic(queue, id, key string, gen uint64, initialDelay, interval time.Duration, run func(ctx context.Context) error) {
 	delay := initialDelay
 	if remaining, stamped := q.periodicDelay(key, interval); stamped {
@@ -348,8 +334,6 @@ func (q *RootScheduler) armPeriodic(queue, id, key string, gen uint64, initialDe
 	go q.sleepThenSubmit(delay, submit)
 }
 
-// periodicCurrent reports whether the chain identified by gen still owns key.
-// A cancelled chain, or one superseded by a later registration, does not.
 func (q *RootScheduler) periodicCurrent(key string, gen uint64) bool {
 	q.lock.Lock()
 	defer q.lock.Unlock()
@@ -357,10 +341,10 @@ func (q *RootScheduler) periodicCurrent(key string, gen uint64) bool {
 	return live && current == gen
 }
 
-// CancelPeriodicJob stops the chain for (queue, id) and discards any run of it
-// still waiting in the queue. A run already executing is left to finish: jobs
-// receive the scheduler-wide context and there is no per-job cancellation, so
-// callers that need the job to be finished as well should check QueueActive.
+// CancelPeriodicJob stops the chain for (queue, id) and discards any run of it still waiting in the queue.
+//
+// A running job is left to finish, as there is no per-job cancellation; callers needing it finished should check
+// QueueActive.
 func (q *RootScheduler) CancelPeriodicJob(queue, id string) {
 	key := jobKey(queue, id)
 	q.lock.Lock()
@@ -377,10 +361,7 @@ func (q *RootScheduler) CancelPeriodicJob(queue, id string) {
 	q.metrics.queueDepth.Record(context.Background(), int64(len(q.queue)))
 	q.lock.Unlock()
 
-	// Drop the last-run stamp too. Leaving it behind would make a later
-	// re-registration of the same key sit out most of an interval before its
-	// first run, which for a re-cloned repository means its maintenance jobs
-	// silently skip their first cycle.
+	// Drop the last-run stamp too, or a re-registration (e.g. a re-cloned repository) silently skips its first cycle.
 	if q.store != nil {
 		if err := q.store.DeleteLastRun(key); err != nil {
 			logging.FromContext(q.ctx).WarnContext(q.ctx, "Failed to drop job last run", "key", key, "error", err)
@@ -415,11 +396,10 @@ func (q *RootScheduler) sleepThenSubmit(d time.Duration, fn func()) {
 	}
 }
 
-// periodicDelay returns how long is left of the interval since the job's last
-// recorded run, and whether such a run was recorded at all. An unrecorded job
-// has never run under a store that survives restarts, so callers decide for
-// themselves whether it should fire immediately.
-func (q *RootScheduler) periodicDelay(key string, interval time.Duration) (time.Duration, bool) {
+// periodicDelay returns how long is left of the interval since the job's last recorded run, and whether one was recorded.
+//
+// An unrecorded job has never run under a store that survives restarts, so callers decide whether it fires immediately.
+func (q *RootScheduler) periodicDelay(key string, interval time.Duration) (time.Duration, bool) { //nolint:privatedoc // explains why an unrecorded run is reported separately
 	if q.store == nil {
 		return 0, false
 	}
@@ -502,9 +482,9 @@ func (q *RootScheduler) runJob(ctx context.Context, logger *slog.Logger, job que
 	q.metrics.jobDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(jobAttrs...))
 }
 
-// job_type label values on cachew_scheduler_jobs_total and
-// cachew_scheduler_job_duration_seconds. Several double as the ID suffix they
-// are matched on. jobTypeStartupMaintenance mirrors the git strategy's
+// job_type label values on cachew_scheduler_jobs_total and cachew_scheduler_job_duration_seconds.
+//
+// Several double as the ID suffix they are matched on. jobTypeStartupMaintenance mirrors the git strategy's
 // startupMaintenanceJobID, which this package cannot import without a cycle.
 const (
 	jobTypeClone              = "clone"
@@ -516,7 +496,6 @@ const (
 	jobTypeOther              = "other"
 )
 
-// jobType extracts a normalised job type from the job ID for metric labels.
 func jobType(id string) string {
 	switch {
 	case strings.HasSuffix(id, jobTypeClone), strings.HasSuffix(id, "deferred-mirror-restore"):

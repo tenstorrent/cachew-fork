@@ -14,10 +14,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// TestWriteProxyErrorHonorsHTTPResponderStatus verifies writeProxyError uses
-// the status code carried by an httputil.HTTPResponder (e.g. a wrapped cache
-// open/create failure) instead of always collapsing to 502, while a plain,
-// non-HTTPResponder error still falls back to 502 as before.
+// TestWriteProxyErrorHonorsHTTPResponderStatus checks an HTTPResponder's status is used, and plain errors still get 502.
 func TestWriteProxyErrorHonorsHTTPResponderStatus(t *testing.T) {
 	tests := []struct {
 		name       string

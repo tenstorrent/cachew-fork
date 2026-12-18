@@ -11,17 +11,15 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/metrics"
 )
 
-// Eviction reasons. Constants rather than inline strings so label values are
-// greppable.
+// Eviction reasons, as constants so label values are greppable.
 const (
 	// evictReasonExpired is an entry deleted because it passed its TTL.
 	evictReasonExpired = "expired"
-	// evictReasonSize is an entry deleted, least recently accessed first, to
-	// get back under the size limit.
+	// evictReasonSize is an entry deleted, least recently accessed first, to fit the size limit.
 	evictReasonSize = "size"
-	// evictReasonOrphaned is a metadata record whose file was already gone. It
-	// frees no bytes, and is tracked separately because a non-zero rate means
-	// something else is deleting the cache's files.
+	// evictReasonOrphaned is a metadata record whose file was already gone.
+	//
+	// It frees no bytes; a non-zero rate means something else is deleting the cache's files.
 	evictReasonOrphaned = "orphaned"
 )
 
@@ -30,8 +28,7 @@ const (
 // Held by pointer so every namespaced view of a backend shares one set of
 // instruments.
 type cacheMetrics struct {
-	// backend labels every series, so a tiered cache's disk and S3 tiers stay
-	// distinguishable. Fixed per backend rather than passed per call.
+	// backend labels every series so a tiered cache's disk and S3 tiers stay distinguishable.
 	backend       string
 	meter         metric.Meter
 	evictions     metric.Int64Counter
@@ -43,10 +40,8 @@ type cacheMetrics struct {
 
 // newCacheMetrics constructs the eviction instruments for a backend.
 //
-// Caches are built before metrics.New installs the global meter provider, so
-// these start as delegating stubs. Nothing here is recorded until the first
-// sweep or read, which is long after startup, but it does mean a backend
-// constructor must not record anything.
+// Caches are built before metrics.New installs the global meter provider, so these start as delegating stubs
+// and a backend constructor must not record anything.
 func newCacheMetrics(backend string) *cacheMetrics {
 	meter := otel.Meter("cachew.cache")
 	return &cacheMetrics{
@@ -72,16 +67,11 @@ func newCacheMetrics(backend string) *cacheMetrics {
 	}
 }
 
-// registerSizeLimit publishes the limit eviction is enforcing, read from
-// observe on every collection, and returns the registration the caller
-// unregisters when the backend closes.
+// registerSizeLimit publishes the enforced size limit as an observable gauge.
 //
-// Observable rather than recorded from [Disk.SetSizeLimit], because that only
-// writes when the limit changes. A cache whose shared storage budget never
-// binds sits at its configured limit-mb for the life of the process, so a
-// write-on-change gauge would publish nothing at all and the series would be
-// missing exactly when the cache is healthy.
-func (m *cacheMetrics) registerSizeLimit(observe func() int64) metric.Registration {
+// [Disk.SetSizeLimit] only fires on change, so a write-on-change gauge would publish nothing for a cache whose
+// limit never moves, losing the series exactly when the cache is healthy.
+func (m *cacheMetrics) registerSizeLimit(observe func() int64) metric.Registration { //nolint:privatedoc // explains why the gauge is observable
 	return metrics.RegisterObservableGauge(m.meter, "cachew.cache.size_limit_bytes", "By",
 		"Size limit an eviction sweep is currently enforcing, by backend. Can be below the configured "+
 			"limit-mb when a shared storage budget gave space to another component",

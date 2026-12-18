@@ -32,13 +32,10 @@ const (
 	goodCredentials = "Bearer good-token"
 )
 
-// forgedKey is an attacker-chosen key, i.e. one that is not the key its
-// repository metadata implies.
+// forgedKey is an attacker-chosen key, not the one its repository metadata implies.
 var forgedKey = cache.NewKey("attacker-chosen") //nolint:gochecknoglobals
 
-// upstreamRedirectTransport routes the authorization probes apiv1 makes against
-// https://github.com/... at a local fake upstream, so no test touches the real
-// internet.
+// upstreamRedirectTransport routes apiv1's authorization probes to a local fake upstream so tests stay offline.
 type upstreamRedirectTransport struct {
 	baseURL string
 }
@@ -55,8 +52,6 @@ func (t upstreamRedirectTransport) RoundTrip(req *http.Request) (*http.Response,
 	return http.DefaultTransport.RoundTrip(routed)
 }
 
-// newFakeUpstream serves smart-HTTP ref advertisements for one public and one
-// private repository, the private one only to goodCredentials.
 func newFakeUpstream(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -85,10 +80,8 @@ func seedObject(ctx context.Context, t *testing.T, c cache.Cache, key cache.Key,
 	assert.NoError(t, cw.Close())
 }
 
-// newGitAuthzAPI mounts apiv1 exactly as the strategy registry does — on a
-// namespaced view of the same root cache the git strategy writes through — and
-// seeds that root with the objects the git strategy would have produced.
-func newGitAuthzAPI(t *testing.T, config strategy.APIV1Config) (http.Handler, context.Context) {
+// newGitAuthzAPI mounts apiv1 as the registry does, on a namespaced view of the root cache git writes through.
+func newGitAuthzAPI(t *testing.T, config strategy.APIV1Config) (http.Handler, context.Context) { //nolint:privatedoc // why the cache layout matters
 	t.Helper()
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	root := newSeededGitCache(ctx, t)
@@ -117,8 +110,7 @@ func newSeededGitCache(ctx context.Context, t *testing.T) cache.Cache {
 		seedObject(ctx, t, gitCache, object.Key, object.Headers(), "contents of "+object.Upstream)
 	}
 
-	// An object written before repository metadata existed, and one at an
-	// attacker-chosen key whose metadata claims the public repository.
+	// A pre-metadata object, and one at an attacker-chosen key whose metadata claims the public repository.
 	seedObject(ctx, t, gitCache, cache.NewKey("legacy.snapshot"), http.Header{}, "legacy contents")
 	forged := gitobject.Snapshot(privateUpstream)
 	forged.Upstream = publicUpstream
@@ -130,11 +122,10 @@ func newSeededGitCache(ctx context.Context, t *testing.T) cache.Cache {
 	return root
 }
 
-// TestGitNamespaceObjectAuthorization pins the bypass this closes: apiv1 hands
-// out whichever namespace the caller names and cache namespacing replaces
-// rather than nests, so /api/v1/object/git/<key> reached the git strategy's
-// private-repository snapshots with no authorization check at all. Keys are an
-// unsalted hash of the upstream URL, so they are computable offline.
+// TestGitNamespaceObjectAuthorization pins that /api/v1/object/git/<key> authorizes reads.
+//
+// Namespacing replaces rather than nests, and keys hash the upstream URL, so private
+// snapshots were otherwise reachable by computing their key offline.
 func TestGitNamespaceObjectAuthorization(t *testing.T) {
 	handler, ctx := newGitAuthzAPI(t, strategy.APIV1Config{})
 
@@ -148,9 +139,7 @@ func TestGitNamespaceObjectAuthorization(t *testing.T) {
 		wantStatus int
 		wantBody   string
 	}{
-		// Denials report absence: keys are computable offline, so distinguishing
-		// "you may not read this" from "not here" would tell an anonymous client
-		// which private repositories this deployment mirrors.
+		// Denials report absence, else computable keys reveal which private repositories are mirrored.
 		{name: "AnonymousPrivateSnapshotReportedAbsent", method: http.MethodGet, namespace: "git",
 			key: gitobject.Snapshot(privateUpstream).Key, wantStatus: http.StatusNotFound},
 		{name: "RejectedCredentialsReportedAbsent", method: http.MethodGet, namespace: "git",
@@ -173,9 +162,7 @@ func TestGitNamespaceObjectAuthorization(t *testing.T) {
 			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
 		{name: "UnattributableObjectNotFound", method: http.MethodGet, namespace: "git",
 			key: cache.NewKey("legacy.snapshot"), authHeader: goodCredentials, wantStatus: http.StatusNotFound},
-		// Relabelling cannot launder a git object: keys are derived from the
-		// upstream URL, so a claim of a different repository no longer
-		// reproduces the key the object is stored at.
+		// Keys derive from the upstream URL, so relabelled metadata no longer reproduces the object's key.
 		{name: "ForgedRepositoryMetadataNotFound", method: http.MethodGet, namespace: "git",
 			key: forgedKey, authHeader: goodCredentials, wantStatus: http.StatusNotFound},
 		{name: "MissingObjectNotFound", method: http.MethodGet, namespace: "git",
@@ -186,12 +173,9 @@ func TestGitNamespaceObjectAuthorization(t *testing.T) {
 			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
 		{name: "MetadataUpdateRefused", method: http.MethodPatch, namespace: "git",
 			key: gitobject.Snapshot(publicUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusForbidden},
-		// Namespace names may contain uppercase, and a case-insensitive filesystem
-		// collates them to one directory of objects while their metadata is keyed
-		// byte-exactly. A differently cased spelling must therefore not reach the
-		// git namespace's files with its controls skipped: reads find no metadata
-		// and fail closed, and mutations of the objects every consumer of a
-		// repository restores from stay refused.
+		// Case-insensitive filesystems collate case variants to the git directory while metadata is byte-exact.
+		//
+		// So case variants must not skip the git controls: reads fail closed and mutations stay refused.
 		{name: "CaseVariantReadNotFound", method: http.MethodGet, namespace: "GIT",
 			key: gitobject.Snapshot(privateUpstream).Key, authHeader: goodCredentials, wantStatus: http.StatusNotFound},
 		{name: "CaseVariantMutationRefused", method: http.MethodPost, namespace: "GIT",
@@ -239,11 +223,9 @@ func requestObject(
 	return w
 }
 
-// TestDeniedObjectReadsLookExactlyLikeAbsentOnes pins that the object API is not
-// an oracle for what a deployment mirrors. Keys are an unsalted hash of the
-// upstream URL, so a client can compute the key of a private repository it only
-// guessed the name of; if a refused read answered differently from a read of a
-// key that was never written, that guess would be confirmed by the difference.
+// TestDeniedObjectReadsLookExactlyLikeAbsentOnes pins that the object API is not an oracle for what is mirrored.
+//
+// Keys hash the upstream URL, so any difference from an absent key would confirm a guessed private repository.
 func TestDeniedObjectReadsLookExactlyLikeAbsentOnes(t *testing.T) {
 	handler, ctx := newGitAuthzAPI(t, strategy.APIV1Config{})
 
@@ -272,10 +254,9 @@ func TestDeniedObjectReadsLookExactlyLikeAbsentOnes(t *testing.T) {
 	}
 }
 
-// TestGitNamespaceObjectAuthorizationDisabled covers the escape hatch for
-// deployments that knowingly mirror only public repositories: with
-// disable-git-object-authz set, reads that carry no credentials at all are
-// served, while mutations of the namespace stay refused.
+// TestGitNamespaceObjectAuthorizationDisabled covers disable-git-object-authz for public-only deployments.
+//
+// Anonymous reads are served, while mutations of the namespace stay refused.
 func TestGitNamespaceObjectAuthorizationDisabled(t *testing.T) {
 	handler, ctx := newGitAuthzAPI(t, strategy.APIV1Config{DisableGitObjectAuthz: true})
 
@@ -303,8 +284,7 @@ func TestGitNamespaceObjectAuthorizationDisabled(t *testing.T) {
 			key: cache.NewKey("legacy.snapshot"), wantStatus: http.StatusOK, wantBody: "legacy contents"},
 		{name: "PublicRepositoryStillServed", method: http.MethodGet,
 			key: gitobject.Snapshot(publicUpstream).Key, wantStatus: http.StatusOK, wantBody: "contents of " + publicUpstream},
-		// The flag disables authorization of reads only: nothing outside the git
-		// strategy legitimately writes these objects.
+		// The flag covers reads only: nothing outside the git strategy legitimately writes these objects.
 		{name: "MutationStillRefused", method: http.MethodPost,
 			key: gitobject.Snapshot(publicUpstream).Key, wantStatus: http.StatusForbidden},
 		{name: "DeleteStillRefused", method: http.MethodDelete,
@@ -322,13 +302,10 @@ func TestGitNamespaceObjectAuthorizationDisabled(t *testing.T) {
 	}
 }
 
-// TestGitObjectAuthzIndependentOfGitStrategyFlag pins that the two escape
-// hatches stay two knobs. The git strategy's disable-upstream-authz opens its
-// own /git/ routes only; the object API's gate is governed solely by
-// disable-git-object-authz, so a deployment that opens one entry point does not
-// silently open the other. Both strategies are built here the way config.Load
-// builds them — one mux, one root cache — so a future change that plumbed one
-// config into the other would fail this test.
+// TestGitObjectAuthzIndependentOfGitStrategyFlag pins that the two authz escape hatches stay independent.
+//
+// disable-upstream-authz opens only /git/ routes; disable-git-object-authz only the object API. Both are
+// built as config.Load does (one mux, one root cache) so plumbing one config into the other fails here.
 func TestGitObjectAuthzIndependentOfGitStrategyFlag(t *testing.T) {
 	for _, bin := range []string{"git", "git-lfs"} {
 		if _, err := exec.LookPath(bin); err != nil {
@@ -341,10 +318,9 @@ func TestGitObjectAuthzIndependentOfGitStrategyFlag(t *testing.T) {
 		gitConfig  git.Config
 		apiConfig  strategy.APIV1Config
 		wantStatus int
-		// wantGitRouteChallenged asserts the git strategy's own gate, which must
-		// stay closed unless its own flag is set. It is only meaningful while
-		// disable-upstream-authz is unset; once that is set the route is open by
-		// design and the outcome depends on mirror state.
+		// wantGitRouteChallenged asserts the git strategy's own gate stays closed.
+		//
+		// Only meaningful while disable-upstream-authz is unset; otherwise the outcome depends on mirror state.
 		wantGitRouteChallenged bool
 	}{
 		{name: "BothDefaultBothGatesEnforced",
@@ -394,9 +370,7 @@ func TestGitObjectAuthzIndependentOfGitStrategyFlag(t *testing.T) {
 			if !test.wantGitRouteChallenged {
 				return
 			}
-			// A host that cannot resolve, so a denial cannot be mistaken for a
-			// failed fetch: the probes are redirected at the fake upstream, the
-			// git subprocess is not.
+			// An unresolvable host so a denial cannot pass as a failed fetch; only the probes are redirected.
 			gitRequest := httptest.NewRequestWithContext(ctx, http.MethodGet,
 				"/git/example.invalid/acme/private-repo/snapshot.tar.zst", nil)
 			gitRecorder := httptest.NewRecorder()
@@ -406,10 +380,9 @@ func TestGitObjectAuthzIndependentOfGitStrategyFlag(t *testing.T) {
 	}
 }
 
-// TestPutObjectDoesNotPersistCredentials pins that a caller's Authorization
-// header is not stored as object metadata, which ServeCacheHit would otherwise
-// replay to whoever reads the object next, and that the metadata the git and
-// gomod strategies authorize reads against cannot be set by a writer.
+// TestPutObjectDoesNotPersistCredentials pins that writers cannot store Authorization or authz metadata.
+//
+// ServeCacheHit would replay a stored Authorization to the next reader.
 func TestPutObjectDoesNotPersistCredentials(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	root, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})

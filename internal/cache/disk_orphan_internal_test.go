@@ -25,7 +25,6 @@ func newDiskForOrphanTest(t *testing.T, root string) *Disk {
 	return d
 }
 
-// writeEntry stores one entry and returns the path it landed at.
 func writeEntry(t *testing.T, d *Disk, name, payload string) (Key, string) {
 	t.Helper()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
@@ -47,8 +46,7 @@ func TestDiskReclaimsFileWithNoMetadataRecord(t *testing.T) {
 	orphan := filepath.Join(root, d.keyToPath(d.namespace, orphanKey))
 	assert.NoError(t, d.Close())
 
-	// The shape a crash leaves: the entry's file is published at its key, but
-	// nothing in the metadata database points at it.
+	// A crash leaves the entry's file published at its key with no metadata record.
 	assert.NoError(t, os.MkdirAll(filepath.Dir(orphan), 0o750))
 	assert.NoError(t, os.WriteFile(orphan, []byte("unreferenced"), 0o600))
 
@@ -87,8 +85,7 @@ func TestDiskKeepsTempPrefixedFileOutsideShardLayout(t *testing.T) {
 	d := newDiskForOrphanTest(t, root)
 	assert.NoError(t, d.Close())
 
-	// Create never opens a temp file outside a shard directory, so neither of
-	// these is ours to delete however its name reads.
+	// Create never opens a temp file outside a shard directory, so neither is ours to delete.
 	atRoot := filepath.Join(root, diskTempPrefix+"stray")
 	assert.NoError(t, os.WriteFile(atRoot, []byte("not ours"), 0o600))
 	inStrangeDir := filepath.Join(root, "somedir", diskTempPrefix+"stray")
@@ -172,8 +169,7 @@ func TestDiskKeepsFileNamedLikeAKeyButNotHex(t *testing.T) {
 	d := newDiskForOrphanTest(t, root)
 	assert.NoError(t, d.Close())
 
-	// Right length and in a directory that agrees with its first two
-	// characters, so only the hex check keeps it out of the orphan path.
+	// Right length and shard directory, so only the hex check keeps it out of the orphan path.
 	stray := filepath.Join(root, "zz", strings.Repeat("z", hexKeyLength))
 	assert.NoError(t, os.MkdirAll(filepath.Dir(stray), 0o750))
 	assert.NoError(t, os.WriteFile(stray, []byte("keep me"), 0o600))

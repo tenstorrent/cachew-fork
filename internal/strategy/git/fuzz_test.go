@@ -14,27 +14,13 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// fuzzMirrorRoot is absolute and fixed so containment is decided lexically,
-// without the fuzz target touching the filesystem.
+// fuzzMirrorRoot is absolute and fixed so containment is decided lexically, without touching the filesystem.
 const fuzzMirrorRoot = "/var/lib/cachew/git-mirrors"
 
-// FuzzRepoTargetResolution asserts the invariant the traversal bug broke: for
-// any request target cachew accepts, the repository identity the authorization
-// check is made against and the repository whose mirror the bytes come from are
-// provably the same string, and the mirror path never leaves the mirror root.
+// FuzzRepoTargetResolution asserts any accepted target authorizes and serves the same repo, inside the mirror root.
 //
-// The two derivations are independent — the identity is assembled by string
-// concatenation in this package, the on-disk path by url.Parse plus
-// filepath.Join in gitclone — so any input on which they disagree is an
-// opportunity to have access checked against one repository and served from
-// another.
-//
-// "Accepts" means both gates that run before dispatch: validateRepoTarget on the
-// raw target, and validateCanonicalRepoPath on the repository path derived from
-// it. The second is called here rather than restated, so the target keeps
-// exercising the code that actually guards the serve paths; what remains to be
-// proven is that every gated path routes through it and that the identity that
-// survives it stays under the mirror root.
+// The identity (string concat here) and on-disk path (url.Parse in gitclone) are derived independently, so any
+// disagreement lets access be checked against one repo and served from another. Accepted = passes both gates.
 func FuzzRepoTargetResolution(f *testing.F) {
 	seeds := []struct {
 		host     string
@@ -106,12 +92,10 @@ func FuzzRepoTargetResolution(f *testing.F) {
 	})
 }
 
-// FuzzUpstreamCredentialForwarding asserts that what the authorization check
-// examines and what the upstream leg carries cannot diverge: cachew's own
-// credentials may only ever replace the client's on a path that was gated, and
-// only for the organisation that gating authorized. Anywhere else the client's
-// Authorization header must survive byte-for-byte, absence included, because
-// upstream is the only authority on those paths.
+// FuzzUpstreamCredentialForwarding asserts cachew's credentials replace the client's only on gated paths for the authorized org.
+//
+// Anywhere else the client's Authorization header must survive byte-for-byte, absence included, because upstream is the
+// only authority on those paths.
 func FuzzUpstreamCredentialForwarding(f *testing.F) {
 	seeds := []struct {
 		host       string
@@ -192,10 +176,8 @@ func FuzzUpstreamCredentialForwarding(f *testing.F) {
 	})
 }
 
-// servedFromMirror reports whether a path is answered from (or fetched into)
-// the local mirror regardless of the request's query string, and so must always
-// be gated.
-func servedFromMirror(pathValue string) bool {
+// servedFromMirror reports whether a path touches the local mirror regardless of query string, so must always be gated.
+func servedFromMirror(pathValue string) bool { //nolint:privatedoc // states the gating invariant the fuzzer checks
 	for _, suffix := range []string{EnsureRefsPath, "/snapshot.tar.zst", "/snapshot.bundle", "/lfs-snapshot.tar.zst"} {
 		if strings.HasSuffix(pathValue, suffix) {
 			return true

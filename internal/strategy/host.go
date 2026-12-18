@@ -124,8 +124,7 @@ func (d *Host) buildTargetURL(r *http.Request) *url.URL {
 	}
 
 	targetURL := *d.target
-	// d.target.Path is the configured target's own path prefix (e.g. "/a"), which must be
-	// preserved and joined with reqPath, not overwritten by it.
+	// d.target.Path is the target's own path prefix (e.g. "/a"), which must be joined with reqPath, not overwritten.
 	targetURL.Path = strings.TrimSuffix(d.target.Path, "/") + reqPath
 	targetURL.RawPath = ""
 	targetURL.RawQuery = r.URL.RawQuery

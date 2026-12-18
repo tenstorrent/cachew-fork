@@ -18,10 +18,9 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
 
-// Register registers the module proxy, authorizing private module reads with
-// authz. It is the same Authorizer the object API gets, so a private module
-// reached through both entry points is probed and cached once rather than once
-// per entry point.
+// Register registers the module proxy, authorizing private module reads with authz.
+//
+// authz is shared with the object API so a private module is probed and cached once across both entry points.
 func Register(r *strategy.Registry, cloneManager gitclone.ManagerProvider, authz *repoauthz.Authorizer) {
 	strategy.Register(r, "gomod", "Caches Go module proxy requests.", func(ctx context.Context, config Config, cache cache.Cache, mux strategy.Mux) (*Strategy, error) {
 		return New(ctx, config, cache, mux, cloneManager, authz)
@@ -44,17 +43,16 @@ type Strategy struct {
 	proxy        *url.URL
 	goproxy      *goproxy.Goproxy
 	cloneManager *gitclone.Manager
-	// private is nil unless private module support is configured, and authz is
-	// consulted only for the module paths it claims.
+	// private is nil unless configured; authz is consulted only for the module paths it claims.
 	private *CompositeFetcher
 	authz   *repoauthz.Authorizer
 }
 
 var _ strategy.Strategy = (*Strategy)(nil)
 
-// New creates the module proxy strategy. A nil authz gives it an Authorizer of
-// its own, which is only right for a standalone instance: cachewd shares one
-// across every strategy that authorizes the same repositories.
+// New creates the module proxy strategy.
+//
+// A nil authz creates a private Authorizer, which suits only standalone use; cachewd shares one across strategies.
 func New(
 	ctx context.Context,
 	config Config,

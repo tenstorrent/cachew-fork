@@ -14,10 +14,10 @@ import (
 
 type goproxyCacher struct {
 	cache cache.Cache
-	// private reports whether a module proxy path resolves to a private
-	// repository. It is recorded with every object so that reads of it through
-	// the generic object API can be authorized; a nil predicate marks everything
-	// public, which is only correct where no private paths are configured.
+	// private reports whether a module proxy path resolves to a private repository.
+	//
+	// It is recorded with every object so object API reads can be authorized; a nil
+	// predicate marks everything public, correct only where no private paths are configured.
 	private func(name string) bool
 }
 

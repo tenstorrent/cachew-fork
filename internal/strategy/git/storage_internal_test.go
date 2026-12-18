@@ -35,13 +35,11 @@ func TestRepoLabelForUpstream(t *testing.T) {
 func TestStorageMetricSeriesNames(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 
-	// metrics.New sets the global meter provider; restore it or later tests
-	// bind to one this test closes.
+	// metrics.New sets the global meter provider; restore it or later tests bind to one this test closes.
 	prevProvider := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(prevProvider) })
 
-	// Must precede newStorageMetrics: instruments bind at construction to
-	// whatever provider is global then.
+	// Must precede newStorageMetrics: instruments bind to whatever provider is global at construction.
 	client, err := metrics.New(ctx, metrics.Config{
 		ServiceName:      "cachew-storage-test",
 		Port:             0,
@@ -76,8 +74,7 @@ func TestStorageMetricSeriesNames(t *testing.T) {
 		assert.Contains(t, body, want)
 	}
 
-	// Int64Gauge never expires a series, so a departed repo needs an explicit
-	// 0 or it reports its last size forever.
+	// Int64Gauge never expires a series, so a departed repo needs an explicit 0 or reports its last size forever.
 	sm.zeroDepartedRepos(ctx, map[string]struct{}{})
 	assert.Contains(t, scrape(),
 		`cachew_storage_repo_bytes{otel_scope_name="cachew.storage",otel_scope_schema_url="",otel_scope_version="",repository="github.com/org/repo"} 0`)
@@ -92,21 +89,18 @@ func TestDirSizeBytes(t *testing.T) {
 
 	size, err := dirSizeBytes(root)
 	assert.NoError(t, err)
-	// Symlink excluded: not a regular file, so it contributes 0 despite
-	// pointing at "a".
+	// Symlink excluded: not a regular file, so it contributes 0 despite pointing at "a".
 	assert.Equal(t, int64(150), size)
 }
 
 func TestDirSizeBytesMissingRoot(t *testing.T) {
-	// WalkDir's callback swallows every error, including root-not-found, so
-	// this is 0 bytes, not an error — sampleStorageUsage relies on that.
+	// WalkDir's callback swallows root-not-found, so this is 0 bytes, not an error; sampleStorageUsage relies on it.
 	size, err := dirSizeBytes(filepath.Join(t.TempDir(), "does-not-exist"))
 	assert.NoError(t, err)
 	assert.Equal(t, int64(0), size)
 }
 
-// The budget must not give uncounted mirror bytes to the object cache, so a
-// walk that skipped bytes still on disk must report a short count.
+// A walk that skipped bytes still on disk must report a short count, or the budget gives them to the object cache.
 func TestMeasureDirSizeBytesReportsUnreadableSubtree(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores permission bits, so the subtree stays readable")
@@ -125,9 +119,7 @@ func TestMeasureDirSizeBytesReportsUnreadableSubtree(t *testing.T) {
 	assert.False(t, exact, "bytes left on disk but uncounted must be reported")
 }
 
-// Repacks and evictions delete files under a walk in progress, and those bytes
-// really are gone, so treating a vanished entry as a gap would suppress
-// enforcement on every pass.
+// Files deleted mid-walk by repacks and evictions are really gone; counting them as a gap would suppress enforcement.
 func TestMeasureDirSizeBytesTreatsVanishedEntriesAsExact(t *testing.T) {
 	root := t.TempDir()
 	assert.NoError(t, os.WriteFile(filepath.Join(root, "a"), make([]byte, 100), 0o600))
@@ -143,10 +135,8 @@ func TestMeasureDirSizeBytesTreatsVanishedEntriesAsExact(t *testing.T) {
 	assert.True(t, exact, "a missing root is a measurement of nothing, not a failed measurement")
 }
 
-// DiscoverExisting runs `git config` against each discovered path, so a
-// plain directory with a HEAD file isn't enough — these must be real bare
-// repos. Needs `git`, not `git-lfs`.
-func newDiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitclone.Manager {
+// DiscoverExisting runs `git config` on each path, so these must be real bare repos, not dirs with a HEAD file.
+func newDiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitclone.Manager { //nolint:privatedoc // explains why real repos are needed
 	t.Helper()
 	cm := newUndiscoveredMirrorManager(ctx, t, n)
 	_, err := cm.DiscoverExisting(ctx)
@@ -155,8 +145,7 @@ func newDiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitcl
 	return cm
 }
 
-// newUndiscoveredMirrorManager puts n bare mirrors on disk behind a manager
-// that has not yet run DiscoverExisting, as at startup before warm-up.
+// newUndiscoveredMirrorManager puts n bare mirrors behind a manager that has not run DiscoverExisting yet.
 func newUndiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *gitclone.Manager {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -166,9 +155,7 @@ func newUndiscoveredMirrorManager(ctx context.Context, t *testing.T, n int) *git
 	for i := range n {
 		dir := filepath.Join(mirrorRoot, "github.com", "org", fmt.Sprintf("repo%d", i))
 		assert.NoError(t, os.MkdirAll(filepath.Dir(dir), 0o700))
-		// dir is built from t.TempDir() and a fixed "repo%d" pattern, not
-		// external input, and exec.Command passes it as a literal argv entry
-		// rather than through a shell.
+		// dir is built from t.TempDir() and a fixed pattern, and passed as a literal argv entry, not through a shell.
 		cmd := exec.CommandContext(ctx, "git", "init", "--bare", dir)
 		out, err := cmd.CombinedOutput()
 		assert.NoError(t, err, "git init --bare: %s", out)
@@ -194,15 +181,14 @@ func TestSampleStorageUsageSkipsScanWhenAlreadyCancelled(t *testing.T) {
 		storage:      newStorageMetrics(),
 	}
 
-	// The per-repo ctx.Err() check exits before the first Record, so nothing
-	// here should be recorded.
+	// The per-repo ctx.Err() check exits before the first Record, so nothing should be recorded.
 	s.sampleStorageUsage(ctx)
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
 	assert.Equal(t, 0, len(s.storage.seenRepos))
 }
 
-// The sampler starts before warm-up, so an early pass sees a manager that has
-// not finished discovering its mirrors, and a measurement of nothing counts as
-// complete. Enforcing then would give the object cache the whole volume.
+// Before warm-up, undiscovered mirrors measure as zero, so enforcing would give the object cache the whole volume.
 func TestSampleStorageUsageWaitsForReadiness(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 2)
@@ -237,6 +223,8 @@ func TestSampleStorageUsageRecordsRepoSizes(t *testing.T) {
 	}
 
 	s.sampleStorageUsage(ctx)
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
 	assert.Equal(t, 2, len(s.storage.seenRepos))
 	for _, repo := range cm.All() {
 		name := repoLabelForUpstream(repo.UpstreamURL())
@@ -245,9 +233,7 @@ func TestSampleStorageUsageRecordsRepoSizes(t *testing.T) {
 	}
 }
 
-// The sampler's first scan runs before warm-up has discovered the mirrors on
-// disk. Without a rescan when warm-up finishes, the per-repo series stay absent
-// for a whole storage-scan-interval after every restart.
+// Without a rescan after warm-up, per-repo series stay absent for a storage-scan-interval after every restart.
 func TestStorageSamplerRescansWhenWarmupFinishes(t *testing.T) {
 	_, baseCtx, _ := logging.Configure(context.Background(), logging.Config{})
 	ctx, cancel := context.WithCancel(baseCtx)
@@ -272,8 +258,7 @@ func TestStorageSamplerRescansWhenWarmupFinishes(t *testing.T) {
 		s.runStorageSampler(time.Hour)
 	}()
 
-	// The pre-warm-up scan finds nothing, and the hour-long interval rules out
-	// a tick standing in for the rescan.
+	// The pre-warm-up scan finds nothing, and the hour-long interval rules out a tick standing in for the rescan.
 	time.Sleep(100 * time.Millisecond)
 	assert.Equal(t, 0, trackedRepos())
 

@@ -142,8 +142,6 @@ func TestHostHeaders(t *testing.T) {
 	assert.Equal(t, "value", receivedHeaders.Get("X-Custom"))
 }
 
-// upstreamPathRecorder returns an httptest.Server that records the path of every
-// request it receives, along with a function to read the recorded paths.
 func upstreamPathRecorder(t *testing.T) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -201,10 +199,9 @@ func TestHostBuildTargetURLJoinsTargetPathAndRequestPath(t *testing.T) {
 	}
 }
 
-// TestHostDistinctTargetPathsProduceDistinctUpstreamURLs is a regression test for the bug where
-// buildTargetURL overwrote the configured target's path instead of joining it with the request
-// path, causing two differently-configured host blocks to collide on the same upstream URL (and
-// therefore the same cache key).
+// TestHostDistinctTargetPathsProduceDistinctUpstreamURLs guards against target paths being overwritten, not joined.
+//
+// Otherwise two differently-configured host blocks collide on the same upstream URL and cache key.
 func TestHostDistinctTargetPathsProduceDistinctUpstreamURLs(t *testing.T) {
 	backend, recordedPaths := upstreamPathRecorder(t)
 

@@ -372,8 +372,7 @@ func TestRepository_NeedsFetch(t *testing.T) {
 
 	assert.False(t, repo.NeedsFetch(15*time.Minute))
 
-	// A recent failed attempt must also suppress NeedsFetch, even when the
-	// last successful fetch is older than the interval.
+	// A recent failed attempt must suppress NeedsFetch even when the last success is older than the interval.
 	repo.metaMu.Lock()
 	repo.lastFetch = time.Now().Add(-time.Hour)
 	repo.lastFetchAttempt = time.Now()
@@ -493,16 +492,13 @@ func TestRepository_FetchCoalescingReportsWhetherItFetched(t *testing.T) {
 	assert.True(t, fetched)
 }
 
-// testRefCheckConfig returns a Config with a long RefCheckInterval so tests
-// control precisely when the cached ref check expires.
-func testRefCheckConfig() Config {
+// testRefCheckConfig uses a long RefCheckInterval so tests control when the cached ref check expires.
+func testRefCheckConfig() Config { //nolint:privatedoc // explains the chosen interval
 	cfg := testRepoConfig()
 	cfg.RefCheckInterval = time.Minute
 	return cfg
 }
 
-// newClonedTestRepo creates an upstream and a mirror clone of it, returning
-// the ready Repository and the upstream path for advancing refs.
 func newClonedTestRepo(t *testing.T, cfg Config) (*Repository, string) {
 	t.Helper()
 	tmpDir := t.TempDir()
@@ -523,8 +519,6 @@ func newClonedTestRepo(t *testing.T, cfg Config) (*Repository, string) {
 	return repo, upstreamPath
 }
 
-// advanceBareUpstream adds a commit to the work repo that barePath was cloned
-// from and pushes it, moving the upstream ref ahead of any mirror.
 func advanceBareUpstream(t *testing.T, barePath string) {
 	t.Helper()
 	workPath := filepath.Join(filepath.Dir(barePath), "work")
@@ -570,24 +564,21 @@ func TestRepository_EnsureRefsUpToDate_CachesFailureForBackoff(t *testing.T) {
 	assert.Error(t, err)
 	runs := repo.lsRemoteRuns.Load()
 
-	// During an upstream outage the cached failure is replayed, so serial requests
-	// do not each run their own ls-remote and wait out LsRemoteTimeout.
+	// The cached failure is replayed so serial requests during an outage don't each wait out LsRemoteTimeout.
 	_, err = repo.EnsureRefsUpToDate(ctx)
 	assert.Error(t, err)
 	assert.Equal(t, runs, repo.lsRemoteRuns.Load(), "failed check must be cached for the backoff window")
 
-	// A successful fetch proves upstream is reachable again, so it must drop the
-	// cached failure rather than leaving callers to wait out the backoff. (The
-	// fetch uses the clone's origin remote, which still points at the real
-	// upstream, so it succeeds while ls-remote keeps failing.)
+	// A successful fetch proves upstream is reachable, so it must drop the cached failure.
+	//
+	// The fetch uses origin, which still points at the real upstream, so it succeeds while ls-remote keeps failing.
 	assert.NoError(t, repo.Fetch(ctx))
 	_, err = repo.EnsureRefsUpToDate(ctx)
 	assert.Error(t, err)
 	assert.Equal(t, runs+1, repo.lsRemoteRuns.Load(), "fetch must invalidate the cached failure")
 	runs = repo.lsRemoteRuns.Load()
 
-	// The failure is cached only for a fraction of RefCheckInterval, so recovery
-	// is picked up long before a successful verdict would expire.
+	// Failures are cached for a fraction of RefCheckInterval so recovery is noticed well before a success expires.
 	repo.metaMu.Lock()
 	repo.refCheckErrAt = time.Now().Add(-2 * repo.refCheckFailureBackoff())
 	repo.metaMu.Unlock()
@@ -605,8 +596,7 @@ func TestRepository_EnsureRefsUpToDate_CachesStaleVerdict(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, needsFetch)
 
-	// Expire the fresh cache entry and advance upstream so the next check
-	// observes staleness.
+	// Expire the cache entry and advance upstream so the next check observes staleness.
 	repo.mu.Lock()
 	repo.lastRefCheck = time.Now().Add(-2 * time.Minute)
 	repo.mu.Unlock()
@@ -617,8 +607,7 @@ func TestRepository_EnsureRefsUpToDate_CachesStaleVerdict(t *testing.T) {
 	assert.True(t, needsFetch, "mirror should be detected stale after upstream advanced")
 	runs := repo.lsRemoteRuns.Load()
 
-	// A stale verdict is cached under RefCheckInterval so serial requests
-	// against a behind mirror do not each re-issue ls-remote.
+	// A stale verdict is cached so serial requests against a behind mirror don't each re-issue ls-remote.
 	needsFetch, err = repo.EnsureRefsUpToDate(ctx)
 	assert.NoError(t, err)
 	assert.True(t, needsFetch)
@@ -670,8 +659,7 @@ func TestRepository_EnsureRefsUpToDate_FetchInvalidatesStaleCache(t *testing.T) 
 	assert.NoError(t, err)
 	assert.True(t, needsFetch)
 
-	// A successful fetch must clear the cached stale verdict so the next
-	// check reopens rather than serving "behind" for the rest of the interval.
+	// Fetch must clear the stale verdict, or "behind" would be served for the rest of the interval.
 	assert.NoError(t, repo.Fetch(ctx))
 	assert.False(t, repo.refCheckValid, "fetch must invalidate the cached ref check")
 
@@ -1818,8 +1806,7 @@ func TestCommitLookupsRejectOptionsAndRevisionSyntax(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
-		// option inputs must never be read as git options; revision inputs are
-		// only rejected where the caller promises to pass object names.
+		// option inputs must never be read as git options; revisions are rejected only where callers promise object names.
 		option bool
 	}{
 		{name: "OutputOption", input: "--output=" + sideEffect, option: true},
@@ -1845,8 +1832,7 @@ func TestCommitLookupsRejectOptionsAndRevisionSyntax(t *testing.T) {
 	head := strings.TrimSpace(string(out))
 	assert.Zero(t, repo.missingCommitsLocked(ctx, []string{head}))
 	assert.True(t, repo.HasCommit(ctx, head))
-	// HasCommit resolves symbolic revisions by design, but an option must stay in
-	// revision position rather than changing what git does.
+	// HasCommit resolves symbolic revisions by design, but an option must not change what git does.
 	for _, tt := range tests {
 		if !tt.option {
 			continue

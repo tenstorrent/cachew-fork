@@ -9,14 +9,10 @@ import (
 	"github.com/alecthomas/errors"
 )
 
-// MissingObjects reports which of the given object IDs are absent from the
-// repository's local object database, using a single `git cat-file
-// --batch-check` invocation. Object IDs must be 40- or 64-character lower-case
-// hex; anything else returns an error. The returned slice preserves the input
-// order of missing IDs (deduplicated). It takes the repository read lock only
-// to serialize against operations that hold the write lock; git fetch runs
-// without that lock (see fetchInternal), so the result is a point-in-time
-// snapshot that a concurrent fetch may invalidate by adding objects.
+// MissingObjects returns the given lower-case hex object IDs absent from the local object database, deduplicated, in input order.
+//
+// git fetch runs without the repository lock (see fetchInternal), so the result is a
+// point-in-time snapshot that a concurrent fetch may invalidate by adding objects.
 func (r *Repository) MissingObjects(ctx context.Context, oids []string) ([]string, error) {
 	// Validate and deduplicate preserving order.
 	seen := make(map[string]bool, len(oids))

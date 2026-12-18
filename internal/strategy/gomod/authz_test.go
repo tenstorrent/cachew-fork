@@ -31,9 +31,9 @@ const (
 	clientToken   = "client-token"
 )
 
-// privateUpstream serves bare repositories under root via `git http-backend`,
-// refusing anonymous requests, so cachew's authorization probes get the same
-// answers a real private host would give.
+// privateUpstream serves bare repositories under root via `git http-backend`, refusing anonymous requests.
+//
+// This gives cachew's authorization probes the same answers a real private host would.
 type privateUpstream struct {
 	root    string
 	gitPath string
@@ -71,8 +71,7 @@ func (u *privateUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	handler.ServeHTTP(w, r2)
 }
 
-// rewriteToUpstream sends the https:// probes the authorizer builds from a
-// module path to a local test upstream.
+// rewriteToUpstream sends the https:// probes the authorizer builds from a module path to a local test upstream.
 type rewriteToUpstream struct {
 	target *url.URL
 	inner  http.RoundTripper
@@ -80,8 +79,7 @@ type rewriteToUpstream struct {
 
 func (t *rewriteToUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	clone := r.Clone(r.Context())
-	// Mirrors are laid out by host under the mirror root, so keep the host as the
-	// leading path segment when redirecting the probe at the local upstream.
+	// Mirrors are laid out by host under the mirror root, so keep the host as the leading path segment.
 	clone.URL.Path = "/" + r.URL.Host + r.URL.Path
 	clone.URL.Scheme = t.target.Scheme
 	clone.URL.Host = t.target.Host
@@ -97,9 +95,9 @@ func runGit(t *testing.T, dir string, args ...string) {
 	assert.NoError(t, err, "git %v: %s", args, string(out))
 }
 
-// seedPrivateMirror creates the bare mirror the clone manager would have
-// created for the module's repository, as if cachew had already cloned it with
-// its own service credentials, and returns the mirror root.
+// seedPrivateMirror creates the module's bare mirror as if cachew had cloned it with its own credentials.
+//
+// It returns the mirror root.
 func seedPrivateMirror(t *testing.T) string {
 	t.Helper()
 	mirrorRoot := t.TempDir()
@@ -167,9 +165,9 @@ func get(t *testing.T, server *httptest.Server, target, authorization string) (i
 	return resp.StatusCode, body
 }
 
-// TestPrivateModuleReadsAreAuthorized covers the module proxy's half of the
-// confused-deputy problem: private module content comes from a mirror cloned
-// with cachew's own credentials, so serving it must depend on the client's.
+// TestPrivateModuleReadsAreAuthorized covers the module proxy's half of the confused-deputy problem.
+//
+// Private module content comes from a mirror cloned with cachew's credentials, so serving it must depend on the client's.
 func TestPrivateModuleReadsAreAuthorized(t *testing.T) {
 	targets := []struct {
 		name   string
@@ -224,9 +222,7 @@ func TestPrivateModuleReadsAreAuthorized(t *testing.T) {
 		}
 	})
 
-	// A cached module must not become readable without credentials: goproxy
-	// answers from its Cacher before consulting the fetcher, which is why the
-	// check cannot live in the fetcher.
+	// goproxy answers from its Cacher before the fetcher, so the check cannot live in the fetcher.
 	t.Run("CachedModuleStillRequiresCredentials", func(t *testing.T) {
 		server, _ := newGomodStrategy(t, gomod.Config{
 			Proxy:        "https://proxy.golang.org",
@@ -247,18 +243,15 @@ func TestPrivateModuleReadsAreAuthorized(t *testing.T) {
 			Proxy:        "https://proxy.golang.org",
 			PrivatePaths: []string{"cachew.invalid/org/*"},
 		})
-		// Not a private path, so it is never authorized against upstream; the
-		// public fetcher answers (and fails, with no network here) instead of
-		// the request being refused for want of credentials.
+		// Not a private path, so the public fetcher answers (and fails offline) rather than refusing for credentials.
 		status, _ := get(t, server, "/gomod/cachew.invalid/other/public/@v/list", "")
 		assert.NotEqual(t, http.StatusUnauthorized, status)
 		assert.NotEqual(t, http.StatusForbidden, status)
 	})
 
-	// The escape hatch stops the module proxy authorizing reads. It must not also
-	// relabel the objects it caches as public: that metadata is persisted and
-	// replicated, so it would outlive the flag and travel to every cache tier,
-	// leaving the object API serving private sources anonymously.
+	// The escape hatch skips read authorization but must not relabel cached objects as public.
+	//
+	// That metadata is persisted and replicated to every tier, so it would outlive the flag and expose private sources.
 	t.Run("EscapeHatchRestoresUnauthenticatedReadsWithoutRelabellingObjects", func(t *testing.T) {
 		server, memCache := newGomodStrategy(t, gomod.Config{
 			Proxy:                     "https://proxy.golang.org",
@@ -281,8 +274,7 @@ func TestPrivateModuleReadsAreAuthorized(t *testing.T) {
 	})
 }
 
-// TestPrivateModulePathTraversalDoesNotEscapeTheGate checks that no spelling of
-// a private module's path reaches content without authorization.
+// TestPrivateModulePathTraversalDoesNotEscapeTheGate checks no spelling of a private path bypasses authorization.
 func TestPrivateModulePathTraversalDoesNotEscapeTheGate(t *testing.T) {
 	server, _ := newGomodStrategy(t, gomod.Config{
 		Proxy:        "https://proxy.golang.org",
@@ -317,10 +309,10 @@ func basic(user, password string) string {
 	return req.Header.Get("Authorization")
 }
 
-// zipContainsPrivateSource reports whether a module zip carries the marker only
-// the private fixture's source contains, which is what distinguishes real module
-// content from an empty or public-only response.
-func zipContainsPrivateSource(t *testing.T, body []byte) bool {
+// zipContainsPrivateSource reports whether a module zip carries the private fixture's marker.
+//
+// The marker distinguishes real module content from an empty or public-only response.
+func zipContainsPrivateSource(t *testing.T, body []byte) bool { //nolint:privatedoc // explains what the marker proves
 	t.Helper()
 	const want = "private-source"
 	reader, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))

@@ -16,17 +16,15 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 )
 
-// TestMirrorSnapshotExcludesCommitGraph pins the fix for the incident where a
-// mirror snapshot shipped a commit-graph naming commits a prune had deleted, so
-// every client that seeded from it failed with "Could not read <oid>" until it
-// ran git gc.
+// TestMirrorSnapshotExcludesCommitGraph guards against snapshots shipping a commit-graph naming pruned commits.
+//
+// Such a snapshot made every client seeded from it fail with "Could not read <oid>" until it ran git gc.
 func TestMirrorSnapshotExcludesCommitGraph(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	// A bare mirror carrying the commit-graph a real mirror would have, plus the
-	// object paths that must survive.
+	// A bare mirror with a real mirror's commit-graph, plus the object paths that must survive.
 	mirrorDir := t.TempDir()
 	for _, path := range []string{
 		"objects/info/commit-graphs/graph-abc.graph",
@@ -40,15 +38,13 @@ func TestMirrorSnapshotExcludesCommitGraph(t *testing.T) {
 		assert.NoError(t, os.WriteFile(full, []byte("x"), 0o600))
 	}
 
-	// The graph is derived state, so it must not be archived; the objects that
-	// make up the mirror must be.
+	// The graph is derived state so must not be archived; the mirror's objects must be.
 	mem, err := cache.NewMemory(ctx, cache.MemoryConfig{LimitMB: 100, MaxTTL: time.Hour})
 	assert.NoError(t, err)
 	defer mem.Close()
 
 	key := cache.Key{9, 9, 9}
-	// Archiving into "." from the mirror root is how generateAndUploadMirrorSnapshot
-	// calls this, and it is what makes the "./objects/..." patterns line up.
+	// Archiving "." from the mirror root matches generateAndUploadMirrorSnapshot and the "./objects/..." patterns.
 	err = snapshot.Create(ctx, mem, key, mirrorDir, time.Hour, git.SnapshotExcludePatterns("."), 0)
 	assert.NoError(t, err)
 
@@ -65,8 +61,7 @@ func TestMirrorSnapshotExcludesCommitGraph(t *testing.T) {
 	}
 }
 
-// TestMirrorSnapshotIsUsableAfterRestore is the end-to-end guard: a restored
-// mirror must still be a healthy repository, which is what the stale graph broke.
+// TestMirrorSnapshotIsUsableAfterRestore checks a restored mirror is still healthy, which the stale graph broke.
 func TestMirrorSnapshotIsUsableAfterRestore(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -97,8 +92,7 @@ func TestMirrorSnapshotIsUsableAfterRestore(t *testing.T) {
 	restoredDir := t.TempDir()
 	assert.NoError(t, snapshot.Restore(ctx, mem, key, restoredDir, 0))
 
-	// fsck resolves every ref and object, and is what reported the corruption
-	// on a poisoned snapshot.
+	// fsck resolves every ref and object, and is what reported the corruption on a poisoned snapshot.
 	out, err := exec.Command(gitBin, "-C", restoredDir, "fsck", "--connectivity-only").CombinedOutput()
 	assert.NoError(t, err, string(out))
 	assert.NotContains(t, string(out), "commit-graph")

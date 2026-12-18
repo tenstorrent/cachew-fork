@@ -9,13 +9,11 @@ import (
 )
 
 func TestIsStaleCommitGraphError(t *testing.T) {
-	// Captured from git 2.54 against a mirror whose commit-graph named a commit
-	// the object store no longer had.
+	// Captured from git 2.54 against a mirror whose commit-graph named a pruned commit.
 	const staleGraph = "error: Could not read 4f2b36ef1f9c6dd62239a7817ef3b92ab5b8dbcf\n" +
 		"failed to parse commit 4f2b36ef1f9c6dd62239a7817ef3b92ab5b8dbcf from object database for commit-graph\n"
 
-	// The same broken index, served through upload-pack with
-	// uploadpack.allowAnySHA1InWant, which is what cachew configures.
+	// The same broken index served through upload-pack with uploadpack.allowAnySHA1InWant, as cachew configures.
 	const serveFailure = "error: git upload-pack: git-pack-objects died with error.\n" +
 		"fatal: git upload-pack: aborting due to possible repository corruption on the remote side.\n"
 

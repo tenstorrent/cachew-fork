@@ -32,10 +32,10 @@ type Config struct {
 	OTLPEndpoint       string `hcl:"otlp-endpoint" help:"OTLP endpoint URL." default:"http://localhost:4318"`
 	OTLPInsecure       bool   `hcl:"otlp-insecure" help:"Use insecure connection for OTLP." default:"false"`
 	OTLPExportInterval int    `hcl:"otlp-export-interval" help:"OTLP export interval in seconds." default:"60"`
-	// The OTel Go SDK has no API to forget an attribute set once recorded (see
-	// the upstream TODO in sdk/metric/internal/aggregate/lastvalue.go), so an
-	// unbounded label like a repository name grows memory for the life of the
-	// process without this.
+	// Bounds memory from unbounded labels like repository names.
+	//
+	// The OTel Go SDK cannot forget a recorded attribute set (upstream TODO in
+	// sdk/metric/internal/aggregate/lastvalue.go), so they grow for the process lifetime.
 	CardinalityLimit int `hcl:"cardinality-limit,optional" help:"Maximum distinct attribute sets tracked per instrument per collection cycle. 0 or negative disables the limit." default:"2000"`
 }
 
@@ -169,14 +169,10 @@ func (c *Client) Handler() http.Handler {
 	})
 }
 
-// ServeMetrics starts a dedicated HTTP server for Prometheus metrics scraping.
-// This is only started if Prometheus exporter is enabled.
+// ServeMetrics starts a dedicated Prometheus scrape server if Prometheus is enabled.
 //
-// authorize gates the endpoint and is mandatory: this listener binds every
-// interface, and several series are labelled with the org/repo name of each
-// repository cachew has checked or mirrored, so serving it ungated leaks
-// private repository names to anyone who can reach the port. Passing nil is an
-// error rather than a silent opt-out so the gate cannot be lost by omission.
+// authorize is mandatory (nil is an error): the listener binds every interface and series carry
+// org/repo labels, so serving it ungated leaks private repository names.
 func (c *Client) ServeMetrics(ctx context.Context, authorize func(http.Handler) http.Handler) error {
 	if authorize == nil {
 		return errors.New("metrics server requires an authorization middleware")
@@ -195,9 +191,7 @@ func (c *Client) ServeMetrics(ctx context.Context, authorize func(http.Handler) 
 		Addr:              fmt.Sprintf(":%d", c.port),
 		Handler:           authorize(mux),
 		ReadHeaderTimeout: 5 * time.Second,
-		// The authorization middleware logs its decisions through the request
-		// context, which on this listener is not wrapped by the main mux's
-		// logging middleware.
+		// Authorization logs via the request context, which the main mux middleware does not wrap here.
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 

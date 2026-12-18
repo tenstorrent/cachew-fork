@@ -16,10 +16,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
-// Regression test for the upstream github.com/alecthomas/hcl/v2 bug where
-// AllowExtra(ok bool) ignores ok and always allows extra fields. Registered
-// strategy config blocks must reject unrecognized attributes instead of
-// silently ignoring them.
+// Regression test for the hcl/v2 bug where AllowExtra(ok) ignores ok and always allows extra fields.
 func TestRegisterRejectsUnrecognizedAttribute(t *testing.T) {
 	tests := []struct {
 		name      string

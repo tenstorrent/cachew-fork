@@ -48,7 +48,6 @@ func TestMemoryCacheSoak(t *testing.T) {
 	})
 }
 
-// memoryWriteEntry writes size bytes to key with the given ttl and closes the writer.
 func memoryWriteEntry(ctx context.Context, t *testing.T, c cache.Cache, key cache.Key, size int, ttl time.Duration) {
 	t.Helper()
 	w, err := c.Create(ctx, key, nil, ttl)
@@ -58,8 +57,6 @@ func memoryWriteEntry(ctx context.Context, t *testing.T, c cache.Cache, key cach
 	assert.NoError(t, w.Close())
 }
 
-// memoryActualSize sums the real Content-Length of every key still present, i.e. the ground truth
-// that Stats().Size should match.
 func memoryActualSize(ctx context.Context, t *testing.T, c cache.Cache, keys []cache.Key) int64 {
 	t.Helper()
 	var total int64
@@ -76,9 +73,10 @@ func memoryActualSize(ctx context.Context, t *testing.T, c cache.Cache, keys []c
 	return total
 }
 
-// TestMemoryCloseOverwriteEvictionDoesNotDoubleCountSize reproduces the accounting bug where
-// evictOldest could select the very entry Close() is about to overwrite (it's still present in
-// nsEntries at that point), and Close() would then subtract that entry's old size a second time.
+// TestMemoryCloseOverwriteEvictionDoesNotDoubleCountSize guards against double-subtracting an overwritten entry's size.
+//
+// evictOldest could pick the entry Close() is about to overwrite (still in nsEntries), and Close()
+// would then subtract its old size a second time.
 func TestMemoryCloseOverwriteEvictionDoesNotDoubleCountSize(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	c, err := cache.NewMemory(ctx, cache.MemoryConfig{LimitMB: 1, MaxTTL: time.Hour})
@@ -96,8 +94,7 @@ func TestMemoryCloseOverwriteEvictionDoesNotDoubleCountSize(t *testing.T) {
 	assert.Equal(t, memoryActualSize(ctx, t, c, []cache.Key{key1, key2}), stats.Size)
 }
 
-// TestMemoryCurrentSizeNeverGoesNegative checks that a sequence of writes, overwrites, and
-// evictions never drives the tracked size negative, and always ends up matching the real total.
+// TestMemoryCurrentSizeNeverGoesNegative checks writes, overwrites, and evictions keep tracked size exact and non-negative.
 func TestMemoryCurrentSizeNeverGoesNegative(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	c, err := cache.NewMemory(ctx, cache.MemoryConfig{LimitMB: 1, MaxTTL: time.Hour})

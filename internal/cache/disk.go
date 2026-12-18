@@ -51,32 +51,25 @@ type Disk struct {
 	namespace Namespace
 	db        *diskMetaDB
 	size      *atomic.Int64
-	// limit is the size ceiling eviction enforces, in bytes. Starts at
-	// config.LimitMB. A pointer because Namespace views copy the struct but
-	// must share one mutable limit.
+	// limit is the size ceiling eviction enforces, in bytes, starting at config.LimitMB.
+	//
+	// A pointer because Namespace views copy the struct but must share one mutable limit.
 	limit   *atomic.Int64
 	metrics *cacheMetrics
-	// sizeLimitMetric is the callback publishing limit. Held so [Disk.Close]
-	// can unregister it: an observable callback outlives its registrar, so a
-	// closed cache would keep reporting a limit nothing is enforcing, and a
-	// cache reopened over the same root would publish a second value for the
-	// same series.
+	// sizeLimitMetric is the callback publishing limit, held so [Disk.Close] can unregister it.
+	//
+	// The callback outlives its registrar, so a closed cache would keep reporting an unenforced limit and a cache
+	// reopened over the same root would publish a second value for the same series.
 	sizeLimitMetric metric.Registration
-	// runEviction is buffered so a request made during a sweep is queued
-	// instead of dropped; that sweep may already have read the old limit.
+	// runEviction is buffered so a request made mid-sweep, which may have read the old limit, is queued not dropped.
 	runEviction  chan struct{}
 	stop         context.CancelFunc
 	evictionDone chan struct{}
 	locks        *[diskLockStripes]sync.RWMutex
-	// recentAccess holds access times that recordRead throttled instead of
-	// persisting, so eviction still ranks by true access order. Sweeps run on
-	// every writer close and size-limit change, not just on evict-interval, so
-	// a key read inside the throttle window could otherwise be evicted while it
-	// is the most recently used entry.
+	// recentAccess holds access times recordRead throttled instead of persisting, so eviction ranks by true access order.
 	//
-	// Entries are dropped when the stamp is persisted, when the key is deleted,
-	// and when a sweep expires or evicts it, so the map stays bounded by the
-	// live keyspace. A pointer because Namespace views must share one map.
+	// Sweeps run on every writer close and limit change, so a key read in the throttle window could otherwise be evicted
+	// while most recently used. Entries drop on persist, delete, expiry or eviction; a pointer so Namespace views share it.
 	recentAccess *sync.Map // map[evictEntryKey]time.Time
 }
 
@@ -86,9 +79,8 @@ var _ Cache = (*Disk)(nil)
 
 // NewDisk creates a new disk-based cache instance. config.Root MUST be set.
 //
-// Entries are evicted least recently accessed first when usage exceeds the limit, or when past their TTL. TTLs and access
-// times live in bbolt because filesystem timestamps are unreliable on noatime mounts. Safe for concurrent use within a
-// single Go process.
+// Entries are evicted least recently accessed first over the limit, or past their TTL. TTLs and access times live in
+// bbolt because filesystem timestamps are unreliable on noatime mounts. Safe for concurrent use within one process.
 func NewDisk(ctx context.Context, config DiskConfig) (*Disk, error) {
 	logging.FromContext(ctx).InfoContext(ctx, "Constructing disk cache", "limit-mb", config.LimitMB, "evict-interval", config.EvictInterval, "root", config.Root, "max-ttl", config.MaxTTL)
 	// Validate config
@@ -122,8 +114,7 @@ func NewDisk(ctx context.Context, config DiskConfig) (*Disk, error) {
 
 	logger := logging.FromContext(ctx)
 
-	// Determine the initial size, dropping files the metadata database has no
-	// record of on the way.
+	// Determine the initial size, dropping files the metadata database has no record of.
 	size, err := reconcileOrphanedFiles(ctx, config.Root, db)
 	if err != nil {
 		return nil, errors.Join(err, db.close())
@@ -146,8 +137,7 @@ func NewDisk(ctx context.Context, config DiskConfig) (*Disk, error) {
 	}
 	disk.size.Store(size)
 	disk.limit.Store(int64(config.LimitMB) * 1024 * 1024)
-	// Registered after the limit is stored so the first collection cannot
-	// observe a zero ceiling.
+	// Registered after the limit is stored so the first collection cannot observe a zero ceiling.
 	disk.sizeLimitMetric = disk.metrics.registerSizeLimit(disk.limit.Load)
 
 	go disk.evictionLoop(ctx)
@@ -156,51 +146,18 @@ func NewDisk(ctx context.Context, config DiskConfig) (*Disk, error) {
 }
 
 const (
-	// metaDBFileName is the bbolt database inside the cache root. It is not a
-	// cache entry, so it is excluded from the size accounting and never
-	// reclaimed.
+	// metaDBFileName is the bbolt database in the cache root; not an entry, so excluded from size accounting and eviction.
 	metaDBFileName = "metadata.db"
-	// diskTempPrefix marks an entry still being written, before the rename that
-	// publishes it at its key. Only a killed process leaves one behind.
+	// diskTempPrefix marks an entry still being written before its publishing rename; only a killed process leaves one.
 	diskTempPrefix = ".tmp-"
-	// hexKeyLength is the length of a [Key] in hex, which is the file name a
-	// cache entry is stored under.
+	// hexKeyLength is the hex length of a [Key], which is the file name an entry is stored under.
 	hexKeyLength = 64
 )
 
-// reconcileOrphanedFiles deletes files under root that no metadata record
-// points at, and returns the total size of the files that remain.
+// reconcileOrphanedFiles deletes files no metadata record points at, and returns the size of those that remain.
 //
-// Eviction is driven entirely by walking the metadata database, so a file with
-// no record is invisible to it: never expired, never chosen as an LRU victim,
-// yet counted in the size the limit is enforced against. It would occupy the
-// cache for the process's whole lifetime and be re-counted on every restart.
-//
-// Two things produce them, both requiring the process to die mid-write, which
-// is why this runs at startup and not on a timer. A crash between the rename
-// and the metadata write in commitLocked leaves a complete entry with no
-// record. A crash before the rename leaves the writer's temp file. Neither can
-// happen while cachew is running: commitLocked holds the key's lock across both
-// steps and removes the file if the metadata write fails.
-//
-// It reuses the size walk NewDisk already does, so it adds no second directory
-// traversal, but it is not free: it first reads every metadata record through
-// db.walk and holds a key set sized to the whole cache while the walk runs.
-// Measured at 200k entries, that is ~230ms and ~19 MiB. The scan is also not
-// separable from the size returned here, since a file with no record has to
-// come off that total before eviction starts enforcing the limit against it.
-// Both costs stay below one [Disk.evict] sweep, which walks the same records,
-// stats each one and sorts a larger per-entry slice, every evict-interval
-// rather than once per process.
-//
-// Anything that is neither a temp file this cache could have written nor shaped
-// like a cache entry is left alone and logged. The cache owns this directory,
-// but silently deleting a file this code does not recognise is a worse failure
-// than accounting for it.
-//
-// Logs its cost unconditionally rather than as a metric: this runs inside
-// [NewDisk], before metrics.New installs the meter provider, so anything
-// recorded here would bind to a stub and never surface.
+// Eviction only walks metadata, so an unrecorded file would hold space forever; only a crash mid-commit makes one, hence
+// startup-only. Unrecognised files are kept and logged; cost is logged, as metrics are not installed yet in [NewDisk].
 func reconcileOrphanedFiles(ctx context.Context, root string, db *diskMetaDB) (int64, error) {
 	logger := logging.FromContext(ctx)
 	start := time.Now()
@@ -228,17 +185,13 @@ func reconcileOrphanedFiles(ctx context.Context, root string, db *diskMetaDB) (i
 		if info.IsDir() || path == filepath.Join(root, metaDBFileName) {
 			return nil
 		}
-		// Removing through the root keeps a path swapped for a symlink mid-walk
-		// from deleting anything outside the cache.
+		// Removing through the root stops a path swapped for a symlink mid-walk from deleting outside the cache.
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return errors.Errorf("failed to relativise %s: %w", path, err)
 		}
 
-		// The prefix alone is not enough: [Disk.Create] only ever opens a temp
-		// file inside the shard directory its entry will be published in, so a
-		// ".tmp-" file anywhere else was written by something other than this
-		// cache and falls through to the unrecognised path below.
+		// [Disk.Create] only opens temp files in their entry's shard directory, so a ".tmp-" file elsewhere is not ours.
 		if strings.HasPrefix(info.Name(), diskTempPrefix) && inEntryShardDir(root, path) {
 			if removeErr := cacheRoot.Remove(rel); removeErr != nil {
 				return errors.Errorf("failed to remove abandoned temp file %s: %w", path, removeErr)
@@ -278,10 +231,9 @@ func reconcileOrphanedFiles(ctx context.Context, root string, db *diskMetaDB) (i
 	return size, nil
 }
 
-// entryKeyForPath recovers the namespace and key a cache file is stored under,
-// and reports whether the path is shaped like a cache entry at all. It is the
-// inverse of [Disk.keyToPath]: "<namespace>/<xx>/<hexkey>", or "<xx>/<hexkey>"
-// for the empty namespace.
+// entryKeyForPath inverts [Disk.keyToPath], reporting false if path is not shaped like a cache entry.
+//
+// The layout is "<namespace>/<xx>/<hexkey>", or "<xx>/<hexkey>" for the empty namespace.
 func entryKeyForPath(root, path string) (evictEntryKey, bool) {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
@@ -299,8 +251,7 @@ func entryKeyForPath(root, path string) (evictEntryKey, bool) {
 	}
 
 	hexKey := parts[len(parts)-1]
-	// The sharding directory must agree with the key it holds, otherwise this
-	// is not a file the cache wrote.
+	// A shard directory that disagrees with its key means the cache did not write this file.
 	if !isHexKey(hexKey) || parts[len(parts)-2] != hexKey[:2] {
 		return evictEntryKey{}, false
 	}
@@ -311,15 +262,11 @@ func entryKeyForPath(root, path string) (evictEntryKey, bool) {
 	return evictEntryKey{namespace, key}, true
 }
 
-// inEntryShardDir reports whether path sits directly in a directory that
-// [Disk.keyToPath] would publish an entry into: "<xx>/" or "<namespace>/<xx>/"
-// under root, where <xx> is the two hex digits a key shards on.
+// inEntryShardDir reports whether path sits directly in a "<xx>/" or "<namespace>/<xx>/" shard directory under root.
 //
-// It is the check that keeps temp-file reclamation to paths this cache actually
-// writes temp files in, rather than every file whose name happens to start with
-// the prefix. It deliberately says nothing about the file's own name, because a
-// temp file is named by [os.CreateTemp] and not by its key.
-func inEntryShardDir(root, path string) bool {
+// It confines temp-file reclamation to where this cache writes temp files; the file name is ignored because
+// [os.CreateTemp] chooses it, not the key.
+func inEntryShardDir(root, path string) bool { //nolint:privatedoc // explains why the file name is not checked
 	rel, err := filepath.Rel(root, filepath.Dir(path))
 	if err != nil {
 		return false
@@ -334,18 +281,16 @@ func inEntryShardDir(root, path string) bool {
 	return isShardDir(parts[len(parts)-1])
 }
 
-// isHexKey reports whether name is the lowercase hex form [Key.String]
-// produces. Checked here rather than left to [Key.UnmarshalText], which hashes
-// text it cannot decode instead of rejecting it, so an unrecognised file would
-// be turned into a plausible key and deleted as an orphan.
-func isHexKey(name string) bool {
+// isHexKey reports whether name is the lowercase hex form [Key.String] produces.
+//
+// [Key.UnmarshalText] hashes text it cannot decode, so without this an unrecognised file would be deleted as an orphan.
+func isHexKey(name string) bool { //nolint:privatedoc // explains why UnmarshalText alone is unsafe
 	if len(name) != hexKeyLength {
 		return false
 	}
 	return isLowerHex(name)
 }
 
-// isShardDir reports whether name is a key's two-hex-digit sharding directory.
 func isShardDir(name string) bool {
 	if len(name) != 2 { //nolint:mnd // a shard is the first two hex digits of a key
 		return false
@@ -397,15 +342,10 @@ func (d *Disk) SizeLimit() int64 {
 	return d.limit.Load()
 }
 
-// SetSizeLimit changes the size ceiling eviction enforces and runs a sweep, so
-// a reduction takes effect immediately instead of at the next tick.
+// SetSizeLimit changes the size ceiling and sweeps at once, so a reduction applies before the next tick.
 //
-// The configured limit-mb is the maximum: a caller sharing a storage budget can
-// give the cache less space than the operator allowed, never more. A
-// non-positive limit is ignored, because a zero-sized cache misses everything.
-//
-// The limit is published by the observable gauge registered in [NewDisk], not
-// from here, so the series reports the steady state as well as changes to it.
+// It is capped at limit-mb, so a shared budget can only shrink the cache; non-positive limits are ignored as a zero-sized
+// cache misses everything. The gauge from [NewDisk] publishes it, so the steady state is reported too.
 func (d *Disk) SetSizeLimit(_ context.Context, limitBytes int64) {
 	configured := int64(d.config.LimitMB) * 1024 * 1024
 	if limitBytes <= 0 {
@@ -418,8 +358,9 @@ func (d *Disk) SetSizeLimit(_ context.Context, limitBytes int64) {
 	d.TriggerEviction()
 }
 
-// TriggerEviction asks the eviction loop to sweep. It never blocks: if a sweep
-// is already queued, a second request would only repeat it.
+// TriggerEviction asks the eviction loop to sweep, never blocking.
+//
+// If a sweep is already queued, a second request would only repeat it.
 func (d *Disk) TriggerEviction() {
 	select {
 	case d.runEviction <- struct{}{}:
@@ -516,8 +457,7 @@ func (d *Disk) UpdateMetadata(_ context.Context, key Key, headers http.Header, t
 	if err := d.db.set(key, d.namespace, expiresAt, now, ttl, merged); err != nil {
 		return errors.Errorf("failed to update metadata: %w", err)
 	}
-	// set never extends a live entry's expiry, but a revalidation is demand, so
-	// it renews like a read does.
+	// set never extends a live entry's expiry, but a revalidation is demand, so it renews like a read.
 	return errors.Wrap(d.db.recordAccess(d.namespace, key, expiresAt, now), "failed to renew expiry")
 }
 
@@ -566,20 +506,10 @@ func (d *Disk) Invalidate(ctx context.Context, key Key) error {
 	return errors.WithStack(err)
 }
 
-// recordRead bumps an entry's last access time for LRU and slides its expiry,
-// so entries that stay in demand stay warm.
+// recordRead bumps an entry's last access time for LRU and slides its expiry by its own TTL, keeping hot entries warm.
 //
-// Expiry slides by the entry's own TTL, not max-ttl, so a short-lived object
-// stays short-lived. Entries written before base-TTL tracking have no recorded
-// TTL and expire on their original schedule.
-//
-// The slide is skipped while more than half the window remains, as in the S3
-// backend, otherwise every read of a hot key writes to bbolt to move an expiry
-// that is nowhere near firing.
-//
-// The persisted access stamp is throttled to one write per evict-interval for
-// the same reason. Throttled reads go to recentAccess, which eviction reads, so
-// the throttle costs only stamp durability across a restart, not LRU accuracy.
+// The slide waits until half the window has passed and the stamp persists at most once per evict-interval, sparing bbolt
+// on hot keys; throttled stamps go to recentAccess so LRU stays accurate. Entries with no recorded TTL never slide.
 func (d *Disk) recordRead(ctx context.Context, key Key, meta diskEntryMeta, now time.Time) error {
 	expiresAt := meta.expiresAt
 	extended := false
@@ -594,10 +524,9 @@ func (d *Disk) recordRead(ctx context.Context, key Key, meta diskEntryMeta, now 
 	if err := d.db.recordAccess(d.namespace, key, expiresAt, now); err != nil {
 		return errors.Errorf("failed to record access: %w", err)
 	}
-	// The persisted stamp covers this read, so an overlay value no later than it
-	// is redundant. A concurrent throttled read may have stored a later time,
-	// which the stamp does not cover, so drop only the value seen here and only
-	// if it is still the one stored.
+	// The persisted stamp covers this read, so drop the overlay only if it is still the value seen here and not later.
+	//
+	// A concurrent throttled read may have stored a later time the stamp does not cover.
 	entry := evictEntryKey{d.namespace, key}
 	if prev, ok := d.recentAccess.Load(entry); ok {
 		if at, isTime := prev.(time.Time); !isTime || !at.After(now) {
@@ -610,11 +539,9 @@ func (d *Disk) recordRead(ctx context.Context, key Key, meta diskEntryMeta, now 
 	return nil
 }
 
-// statLocked reads and renews an entry's metadata under the key's read lock, so
-// a concurrent commit or delete cannot land between the read and the renewal.
+// statLocked reads and renews an entry's metadata under the key's read lock, so no commit or delete lands in between.
 //
-// The expired case returns instead of deleting, because Delete takes the same
-// lock exclusively and the caller must release this one first.
+// An expired entry is reported, not deleted, because Delete takes this lock exclusively.
 func (d *Disk) statLocked(
 	ctx context.Context, key Key, fullPath string, now time.Time,
 ) (info os.FileInfo, headers http.Header, expired bool, err error) {
@@ -634,8 +561,7 @@ func (d *Disk) statLocked(
 		return nil, nil, true, nil
 	}
 
-	// A stat is a read, so it renews the entry like an open does. Otherwise a
-	// client that only stats an object lets it expire while still using it.
+	// A stat is a read, so it renews the entry; otherwise a client that only stats an object lets it expire mid-use.
 	if err := d.recordRead(ctx, key, meta, now); err != nil {
 		return nil, nil, false, err
 	}
@@ -755,9 +681,8 @@ func (d *Disk) evictionLoop(ctx context.Context) {
 	}
 }
 
-// sweep runs one eviction pass and records the outcome, so "ran and reclaimed
-// nothing" can be told apart from "never ran".
-func (d *Disk) sweep(ctx context.Context) error {
+// sweep runs one eviction pass and records the outcome, so "ran and reclaimed nothing" differs from "never ran".
+func (d *Disk) sweep(ctx context.Context) error { //nolint:privatedoc // explains why every pass is recorded
 	start := time.Now()
 	err := d.evict(ctx)
 	status := "success"
@@ -794,8 +719,7 @@ func (d *Disk) evict(ctx context.Context) error {
 		info, err := os.Stat(fullPath)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				// Metadata outliving its file. Reclaims no bytes, so it is
-				// counted separately from a real expiry.
+				// Metadata outliving its file reclaims no bytes, so it is counted apart from a real expiry.
 				expiredEntries = append(expiredEntries, evictEntryKey{namespace, key})
 				d.metrics.recordEviction(ctx, evictReasonOrphaned, namespace, 0)
 			}
@@ -839,18 +763,17 @@ func (d *Disk) deleteExpiredEntries(expiredEntries []evictEntryKey) error {
 	if err := d.db.deleteAll(expiredEntries); err != nil {
 		return errors.Errorf("failed to delete expired metadata: %w", err)
 	}
-	// The entries are gone, so their throttled access times rank nothing.
-	// Dropping them keeps recentAccess bounded by the live keyspace.
+	// The entries are gone; dropping their throttled access times keeps recentAccess bounded by the live keyspace.
 	for _, entry := range expiredEntries {
 		d.recentAccess.Delete(entry)
 	}
 	return nil
 }
 
-// lastAccess is the time eviction ranks an entry by: the later of the persisted
-// stamp and any throttled read recordRead kept in memory. Older in-memory values
-// are ignored, since a persist and a throttled read can land in either order.
-func (d *Disk) lastAccess(namespace Namespace, key Key, persisted time.Time) time.Time {
+// lastAccess is the later of the persisted stamp and any throttled read kept in recentAccess.
+//
+// Older in-memory values are ignored, since a persist and a throttled read can land in either order.
+func (d *Disk) lastAccess(namespace Namespace, key Key, persisted time.Time) time.Time { //nolint:privatedoc // explains the ordering race
 	recent, ok := d.recentAccess.Load(evictEntryKey{namespace, key})
 	if !ok {
 		return persisted

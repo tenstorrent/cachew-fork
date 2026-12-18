@@ -12,23 +12,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 )
 
-// authorizeModuleRead gates reads of private modules on the requesting client's
-// own credentials, the same decision the git strategy and the object API make
-// for the same repositories.
+// authorizeModuleRead gates private module reads on the client's own credentials, closing the confused-deputy hole.
 //
-// A private module is served from a mirror cachew cloned with its own service
-// credentials, so without this the module proxy hands the full source of every
-// private repository matching private-paths to any client that can reach the
-// endpoint — the confused-deputy hole the git routes already close.
-//
-// The check has to sit in front of the goproxy handler rather than inside the
-// private Fetcher: goproxy consults its Cacher before calling the fetcher at
-// all, so a fetcher-level check would be skipped for every module already in
-// the (potentially shared, potentially remote) cache.
-// The escape hatch turns off this middleware only. Classification of private
-// modules stays live, because it is also what marks cached objects private, and
-// that marking is persisted and replicated: recording a private module as public
-// would outlive the flag and follow the object into every cache tier.
+// It sits in front of goproxy, not in the Fetcher, because cached modules never reach the fetcher. The escape
+// hatch disables only this; classification stays live because the private marking persists into every cache tier.
 func (s *Strategy) authorizeModuleRead(next http.Handler) http.Handler {
 	if s.config.DisablePrivateModuleAuthz {
 		return next
@@ -57,14 +44,11 @@ func (s *Strategy) authorizeModuleRead(next http.Handler) http.Handler {
 	})
 }
 
-// privateModulePath reports the private module path a goproxy request path
-// addresses, if any.
+// privateModulePath reports the private module path a goproxy request path addresses, if any.
 //
-// The split mirrors goproxy's own: the module path is everything before the
-// first "/@". Every candidate spelling of the path is tested and any match
-// requires authorization, so a disagreement with goproxy's parsing can only
-// ever deny a request goproxy would have served, never the reverse.
-func (s *Strategy) privateModulePath(urlPath string) (string, bool) {
+// Every candidate spelling is tested and any match requires authorization, so disagreeing with
+// goproxy's parsing can only deny a request goproxy would serve, never the reverse.
+func (s *Strategy) privateModulePath(urlPath string) (string, bool) { //nolint:privatedoc // documents the fail-closed parsing invariant
 	if s.private == nil {
 		return "", false
 	}
@@ -76,8 +60,6 @@ func (s *Strategy) privateModulePath(urlPath string) (string, bool) {
 	return "", false
 }
 
-// privateModuleName reports whether a module proxy path, as the goproxy cacher
-// spells it, resolves to a private repository.
 func (s *Strategy) privateModuleName(name string) bool {
 	_, private := s.privateModulePath("/" + name)
 	return private

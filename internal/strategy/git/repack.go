@@ -17,32 +17,26 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// repackJobID and pruneJobID are separate periodic jobs submitted on the
-// repository's own queue, so they never overlap each other or a snapshot. They
-// are deliberately not ordered relative to one another: prune deletes the
-// unreachable objects outright, so a geometric repack that follows it has
-// nothing to undo, and a prune that follows a repack still sees every
-// unreachable object because a geometric roll-up carries them forward.
+// repackJobID and pruneJobID run on the repository's own queue so they never overlap each other or a snapshot.
+//
+// They are deliberately unordered: a repack after prune has nothing to undo, and a prune after a geometric
+// repack still sees every unreachable object because the roll-up carries them forward.
 const (
 	repackJobID = "repack-periodic"
 	pruneJobID  = "prune-periodic"
-	// startupMaintenanceJobID is a one-shot job rather than a periodic one, so
-	// it is absent from maintenanceJobIDs: eviction has no periodic chain to
-	// stop for it. It can still be sitting unstarted on the mirror's queue when
-	// eviction runs, though, so cancelMaintenanceJobs tracks and cancels it
-	// separately via pendingStartupMaintenance instead of folding it into that
-	// list.
+	// startupMaintenanceJobID is one-shot, so it is absent from maintenanceJobIDs.
+	//
+	// It may still be queued when eviction runs, so cancelMaintenanceJobs cancels it via pendingStartupMaintenance.
 	startupMaintenanceJobID = "startup-maintenance"
 )
 
-// Triggers distinguishing which schedule drove an operation, on
-// cachew_git_operations_total and the spans. "incremental" is recorded by the
-// request path in git.go.
+// Triggers recording which schedule drove an operation, on cachew_git_operations_total and the spans.
+//
+// "incremental" is recorded by the request path in git.go.
 const (
 	triggerBackground = "background"
 	triggerStartup    = "startup"
-	// triggerRequest marks work done inline for a client request, such as the
-	// commit-graph repair a serve failure triggers.
+	// triggerRequest marks work done inline for a client request, such as a commit-graph repair.
 	triggerRequest = "request"
 )
 
@@ -96,16 +90,11 @@ func (s *Strategy) repack(ctx context.Context, repo *gitclone.Repository, trigge
 	return errors.Wrap(err, "repack")
 }
 
-// schedulePruneJobs registers the periodic reclamation of objects that no ref
-// points at any more. Kept separate from the repack job because it is far more
-// expensive, holds the fetch exclusion, and so runs on its own much longer
-// interval.
+// schedulePruneJobs is separate from repack because prune is far costlier and holds the fetch exclusion.
 //
-// Its first run is staggered rather than immediate: enabling pruning, or
-// restarting a server whose mirrors have never been pruned, would otherwise
-// queue a full-pack rewrite for every mirror at once, each holding that
-// mirror's fetch exclusion.
-func (s *Strategy) schedulePruneJobs(repo *gitclone.Repository) {
+// The first run is staggered, or enabling pruning would rewrite every mirror's packs at once, each holding its
+// fetch exclusion.
+func (s *Strategy) schedulePruneJobs(repo *gitclone.Repository) { //nolint:privatedoc // explains the separate, staggered schedule
 	upstream := repo.UpstreamURL()
 	firstRun := firstPruneDelay(upstream, s.config.PruneInterval)
 	s.scheduler.SubmitPeriodicJobAfter(upstream, pruneJobID, firstRun, s.config.PruneInterval, func(ctx context.Context) error {
@@ -150,27 +139,10 @@ func (s *Strategy) prune(ctx context.Context, repo *gitclone.Repository, trigger
 	return errors.Wrap(err, "prune")
 }
 
-// scheduleStartupMaintenance queues the one prune and repack that startup-maintenance
-// asks for on a mirror just discovered at startup, so a change to either path can be
-// observed on a real mirror set without waiting out firstPruneDelay's stagger.
+// scheduleStartupMaintenance queues one prune then repack on a mirror discovered at startup.
 //
-// Queued on the mirror's own queue rather than run inline in warmExistingRepos, for
-// two reasons: that loop gates /_readiness and PruneUnreachable is bounded only by
-// prune-timeout (1h by default), and the queue is the one prune, repack and snapshot
-// already share, so this cannot overlap the periodic jobs it duplicates. Those
-// periodics still run on their own schedule — the staggered first prune and, on a
-// volume with no last-run stamp, the immediate first repack — and a second pass
-// finding nothing left to reclaim is the expected outcome, not a problem.
-//
-// Prune runs before repack because the fetch that precedes it in warmExistingRepos
-// is what orphans the objects prune reclaims. Their order is not otherwise
-// significant (see the note on the job IDs above), and a failing prune does not skip
-// the repack: they touch the mirror independently.
-//
-// Marks the mirror pending in s.pendingStartupMaintenance until the job starts
-// running, so cancelMaintenanceJobs can tell a still-queued pass apart from one
-// that is already running or done, and cancel only the former before an
-// eviction deletes the mirror out from under it.
+// Queued, not inline, since warmExistingRepos gates /_readiness and the shared queue avoids overlapping periodics.
+// The pending mark lets cancelMaintenanceJobs cancel a still-queued pass before eviction deletes the mirror.
 func (s *Strategy) scheduleStartupMaintenance(repo *gitclone.Repository) {
 	if !s.config.StartupMaintenance {
 		return
@@ -194,10 +166,8 @@ func (s *Strategy) scheduleStartupMaintenance(repo *gitclone.Repository) {
 	})
 }
 
-// firstPruneDelay spreads mirrors' first prunes over the interval, keyed on the
-// upstream URL so a mirror lands in the same slot across restarts instead of
-// walking towards the front of the window each time the server comes up.
-func firstPruneDelay(upstream string, interval time.Duration) time.Duration {
+// firstPruneDelay hashes the URL so a mirror keeps its slot across restarts instead of drifting to the front.
+func firstPruneDelay(upstream string, interval time.Duration) time.Duration { //nolint:privatedoc // explains why the delay is hashed
 	if interval <= 0 {
 		return 0
 	}

@@ -109,8 +109,7 @@ type classifiedBlocks struct {
 	strategies []*hcl.Block
 }
 
-// apiV1Strategy is the strategy that serves the object API, which is always
-// enabled whether or not the configuration mentions it.
+// apiV1Strategy serves the object API, which is always enabled whether or not the configuration mentions it.
 const apiV1Strategy = "apiv1"
 
 func classifyBlocks(ast *hcl.AST) (*classifiedBlocks, error) {
@@ -138,10 +137,10 @@ func classifyBlocks(ast *hcl.AST) (*classifiedBlocks, error) {
 			return nil, errors.Errorf("%s: unknown block %q (expected \"cache\", \"metadata\", or \"strategy\")", block.Pos, block.Name)
 		}
 	}
-	// A configured apiv1 block replaces the implicit one rather than adding to
-	// it: constructing the strategy twice registers its routes twice, which
-	// http.ServeMux panics on. A second explicit block would do the same, so it
-	// is rejected here rather than left to crash the server at startup.
+	// A configured apiv1 block replaces the implicit one rather than adding to it.
+	//
+	// Constructing the strategy twice registers its routes twice, which http.ServeMux
+	// panics on, so a second explicit block is rejected here instead of crashing startup.
 	explicit := 0
 	for _, block := range result.strategies {
 		if block.Name != apiV1Strategy {

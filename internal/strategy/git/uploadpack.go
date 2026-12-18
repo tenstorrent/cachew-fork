@@ -12,21 +12,18 @@ import (
 )
 
 // uploadPackParseLimit bounds CPU and memory spent on hostile request bodies.
-// Real upload-pack bodies are tiny (a few want lines plus optional haves), so
-// 4 MiB covers monorepo fetches and still bounds crafted input.
+//
+// Real upload-pack bodies are tiny, so 4 MiB covers monorepo fetches and still bounds crafted input.
 const uploadPackParseLimit = 4 * 1024 * 1024
 
 // There is deliberately no separate cap on the number of want OIDs.
-// uploadPackParseLimit already bounds the want count: a want line is ~50 bytes
-// on the wire, so 4 MiB admits at most ~84k wants, which bounds both the map
-// here and the cat-file stdin the incremental path builds from it. An explicit
-// count cap only ever fired on legitimate traffic: repos with many refs
-// (tt-metal advertises ~38k) silently skipped the incremental path. cachew is a
-// trusted-environment cache, not a security boundary.
+//
+// uploadPackParseLimit already bounds it (~84k wants of ~50 bytes); a count cap only fired on
+// legitimate many-ref repos (tt-metal advertises ~38k), silently skipping the incremental path.
 
-// errBodyTooLarge is returned when a body exceeds uploadPackParseLimit. It is a
-// sentinel so callers can tell a declined but otherwise legitimate fetch from an
-// ordinary malformed body.
+// errBodyTooLarge is returned when a body exceeds uploadPackParseLimit.
+//
+// A sentinel so callers can tell a declined but legitimate fetch from a malformed body.
 var errBodyTooLarge = errors.Errorf("upload-pack body exceeds parse limit of %d bytes", uploadPackParseLimit)
 
 // UploadPackRequest is the parsed form of a git-upload-pack request body.
@@ -35,14 +32,13 @@ type UploadPackRequest struct {
 	HasHaves bool     // body contains at least one "have <oid>" line. Informational only: incremental pull-through does not gate on it, because a fetch with haves may still need objects the mirror lacks. RequestIsClone in repocounts.go is the path that does gate on haves.
 	LsRefs   bool     // protocol v2 command=ls-refs (ref discovery, not a fetch)
 	WantRefs bool     // body contains protocol v2 "want-ref <ref>" lines
-	// RefPrefixes holds an ls-refs request's ref-prefix arguments: the only refs
-	// the client asked to be listed. Empty means every ref.
+	// RefPrefixes holds an ls-refs request's ref-prefix arguments; empty means every ref.
 	RefPrefixes []string
 }
 
-// ParseUploadPackRequest parses a git-upload-pack request body (pkt-line format,
-// protocol v0/v1 or v2). gzipEncoded indicates the body is gzip compressed
-// (Content-Encoding: gzip). A malformed or oversized body returns an error so
+// ParseUploadPackRequest parses a pkt-line git-upload-pack request body (protocol v0/v1 or v2).
+//
+// gzipEncoded means Content-Encoding: gzip. A malformed or oversized body returns an error so
 // callers can skip incremental handling.
 func ParseUploadPackRequest(body []byte, gzipEncoded bool) (UploadPackRequest, error) {
 	data := body
@@ -82,8 +78,7 @@ func parsePktLines(data []byte) (UploadPackRequest, error) {
 			return UploadPackRequest{}, errors.Wrap(err, "invalid pkt-line length")
 		}
 
-		// pktLen 0 = flush-pkt, 1 = delim-pkt (v2), 2 = response-end. None carry a
-		// payload. The pkt-line spec reserves 0, 1 and 2; 3 is invalid.
+		// 0 = flush-pkt, 1 = delim-pkt (v2), 2 = response-end carry no payload; 3 is invalid.
 		if pktLen == 3 {
 			return UploadPackRequest{}, errors.New("invalid pkt-line length value 3")
 		}
@@ -113,9 +108,9 @@ func parsePktLines(data []byte) (UploadPackRequest, error) {
 func handleLine(line []byte, r *UploadPackRequest, seen map[string]struct{}) error {
 	switch {
 	case bytes.HasPrefix(line, []byte("want ")):
-		// First want line may carry capabilities after the OID. Protocol v0
-		// separates them with a NUL (gitprotocol-pack(5)); some clients and
-		// fixtures use a space. Truncate at the first of either.
+		// The first want line may carry capabilities after the OID.
+		//
+		// Protocol v0 separates them with a NUL (gitprotocol-pack(5)); some clients and fixtures use a space.
 		rest := line[5:]
 		if i := bytes.IndexAny(rest, " \x00"); i >= 0 {
 			rest = rest[:i]
@@ -145,7 +140,6 @@ func handleLine(line []byte, r *UploadPackRequest, seen map[string]struct{}) err
 	return nil
 }
 
-// parseHex4 converts 4 ASCII hex bytes to an integer.
 func parseHex4(b []byte) (int, error) {
 	dst := make([]byte, 2)
 	n, err := hex.Decode(dst, b)

@@ -12,7 +12,6 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 )
 
-// pkt formats a single pkt-line with the length prefix.
 func pkt(s string) string {
 	n := len(s) + 4
 	return fmt.Sprintf("%04x%s", n, s)
@@ -68,8 +67,7 @@ func TestParseUploadPackRequest(t *testing.T) {
 		},
 		{
 			name: "V0SubsequentWantSpaceCapabilities",
-			// Some fixtures and non-git clients separate capabilities with a space;
-			// accept either delimiter so incremental engages for both.
+			// Some fixtures and non-git clients separate capabilities with a space, so incremental must engage for both.
 			body: buildBody(
 				pkt("want "+oid1+" multi_ack side-band-64k agent=git/2.45\n"),
 				flushPkt,
@@ -208,10 +206,10 @@ func TestParseUploadPackRequest(t *testing.T) {
 	}
 }
 
-// TestParseUploadPackRequestManyWants pins the absence of a want-count cap:
-// repos with thousands of refs (tt-metal advertises ~38k) must keep their full
-// want list so the incremental path stays engaged. The only bound is
-// uploadPackParseLimit, which admits ~84k want lines.
+// TestParseUploadPackRequestManyWants pins the absence of a want-count cap.
+//
+// Repos like tt-metal (~38k refs) must keep their full want list so the incremental path stays engaged.
+// The only bound is uploadPackParseLimit, which admits ~84k want lines.
 func TestParseUploadPackRequestManyWants(t *testing.T) {
 	const wantCount = 20000
 

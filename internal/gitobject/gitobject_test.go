@@ -12,9 +12,9 @@ import (
 
 const upstream = "https://github.com/acme/private-repo"
 
-// TestKeysMatchLegacyDerivation pins the key derivation this package took over
-// from the git strategy, so moving it here cannot silently invalidate every
-// object already in a deployed cache.
+// TestKeysMatchLegacyDerivation pins the key derivation taken over from the git strategy.
+//
+// Moving it here must not silently invalidate every object already in a deployed cache.
 func TestKeysMatchLegacyDerivation(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -51,8 +51,7 @@ func TestRepositoryIsSelfAuthenticating(t *testing.T) {
 		{"SurvivesMergedHeaders", object.Key,
 			object.Headers(http.Header{"Content-Type": {"application/zstd"}}), upstream, true},
 		{"NoMetadata", object.Key, http.Header{}, "", false},
-		// A relabelled object is no longer stored at the key its metadata
-		// implies, which is what makes the claim unforgeable.
+		// A relabelled object is no longer stored at the key its metadata implies, making the claim unforgeable.
 		{"RelabelledUpstream", object.Key, relabelled.Headers(), "", false},
 		{"MissingKind", object.Key,
 			http.Header{gitobject.UpstreamHeader: {upstream}}, "", false},

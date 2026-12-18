@@ -135,9 +135,9 @@ func (p *privateFetcher) ensureReady(ctx context.Context, repo *gitclone.Reposit
 }
 
 func (p *privateFetcher) verifyCommitExists(ctx context.Context, repo *gitclone.Repository, version string) error {
-	// checkoutRef's leading-"-" rejection is a second, independent layer ahead
-	// of HasCommit's --end-of-options: this ref is a raw, unvalidated version
-	// string from the request, same as the checkout path below.
+	// checkoutRef's leading-"-" rejection is a second layer ahead of HasCommit's --end-of-options.
+	//
+	// This ref is a raw, unvalidated version string from the request, same as the checkout path below.
 	ref, ok := checkoutRef(version)
 	if !ok || !repo.HasCommit(ctx, ref) {
 		return errors.Errorf("commit %s not found in repository %s", version, repo.UpstreamURL())
@@ -199,8 +199,7 @@ func (p *privateFetcher) listVersions(ctx context.Context, repo *gitclone.Reposi
 
 func (p *privateFetcher) getCommitTime(ctx context.Context, repo *gitclone.Repository, ref string) (time.Time, error) {
 	output, err := gitclone.WithReadLockReturn(repo, func() ([]byte, error) {
-		// ref derives from a requested version, so --end-of-options keeps it in
-		// revision position whatever it starts with.
+		// ref derives from a requested version, so --end-of-options keeps it in revision position.
 		// #nosec G204 - repo.Path() is ours and ref cannot be read as an option
 		cmd := exec.CommandContext(ctx, "git", "-C", repo.Path(), "log", "-1", "--format=%cI",
 			"--end-of-options", ref)
@@ -327,15 +326,11 @@ func (r *readSeekCloser) Close() error {
 	return nil
 }
 
-// checkoutRef returns the revision to check out for a module version, and
-// whether it can be passed to git at all.
+// checkoutRef returns the revision to check out for a module version, and whether git can take it safely.
 //
-// Unlike the plumbing commands, "git checkout" has no --end-of-options, so a
-// revision that begins with "-" would be read as an option: "--pathspec-from-file"
-// and friends make that a way to reach files outside the clone. The module proxy
-// only routes canonical versions and resolved revisions to a fetcher, so nothing
-// legitimate is refused here.
-func checkoutRef(version string) (string, bool) {
+// "git checkout" has no --end-of-options, so a leading "-" would be read as an option (e.g. --pathspec-from-file
+// reaching files outside the clone). Only canonical versions and resolved revisions reach here, so nothing legit is refused.
+func checkoutRef(version string) (string, bool) { //nolint:privatedoc // documents an option-injection hazard
 	ref := VersionToGitRef(version)
 	if ref == "" || strings.HasPrefix(ref, "-") {
 		return "", false

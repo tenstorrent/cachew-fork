@@ -11,8 +11,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
 )
 
-// handleLifetimeTotals registers the admin endpoints that read the lifetime
-// byte totals and seed them once with history from before they existed.
+// handleLifetimeTotals registers admin endpoints to read the lifetime byte totals and seed them once with prior history.
 func handleLifetimeTotals(mux *http.ServeMux, totals *transfer.Totals) {
 	mux.HandleFunc("GET /admin/lifetime-totals", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

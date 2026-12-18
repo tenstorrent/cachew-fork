@@ -12,8 +12,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/metrics"
 )
 
-// RecordServed adds n response body bytes written to clients under the request
-// path prefix (the strategy's mount, such as git or gomod).
+// RecordServed adds n response body bytes written to clients under prefix, the strategy's mount (git, gomod).
 func RecordServed(ctx context.Context, prefix string, n int64) {
 	if n <= 0 {
 		return
@@ -27,10 +26,9 @@ func RecordServed(ctx context.Context, prefix string, n int64) {
 	counter.Add(ctx, n, metric.WithAttributes(attribute.String("prefix", prefix)))
 }
 
-// CountServed wraps next so the response body bytes of every request count as
-// served under prefixOf(request), unless that prefix is one of excluded. HEAD
-// requests are never counted: net/http discards their bodies but Write still
-// reports the bytes.
+// CountServed wraps next so response body bytes count as served under prefixOf(request), unless excluded.
+//
+// HEAD requests are never counted: net/http discards their bodies but Write still reports the bytes.
 func CountServed(next http.Handler, prefixOf func(*http.Request) string, excluded ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		prefix := prefixOf(r)
@@ -44,8 +42,7 @@ func CountServed(next http.Handler, prefixOf func(*http.Request) string, exclude
 	})
 }
 
-// countingWriter implements http.Flusher itself because the git spool
-// type-asserts for it; everything else reaches the wrapped writer via Unwrap.
+// countingWriter implements http.Flusher because the git spool type-asserts for it; the rest goes via Unwrap.
 type countingWriter struct {
 	http.ResponseWriter
 	n int64

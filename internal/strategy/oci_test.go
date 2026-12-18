@@ -177,7 +177,7 @@ func (f *fakeRegistry) set(fn func(f *fakeRegistry)) {
 }
 
 // newOCITestMux disables client authorization, whose probes would otherwise appear in the fake's request log.
-func newOCITestMux(t *testing.T, f *fakeRegistry, config strategy.OCIConfig) *http.ServeMux {
+func newOCITestMux(t *testing.T, f *fakeRegistry, config strategy.OCIConfig) *http.ServeMux { //nolint:privatedoc // explains why authz is disabled
 	t.Helper()
 	config.DisableClientAuthz = true
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})

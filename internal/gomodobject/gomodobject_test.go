@@ -15,9 +15,9 @@ const (
 	zipName    = modulePath + "/@v/v1.0.0.zip"
 )
 
-// TestKeysAreTheModuleProxyPath pins that keys stay the unsalted hash of the
-// name the module proxy caches under, which is both what makes objects
-// addressable through the object API and what makes their metadata verifiable.
+// TestKeysAreTheModuleProxyPath pins keys to the unsalted hash of the module proxy's cache name.
+//
+// That makes objects addressable through the object API and their metadata verifiable.
 func TestKeysAreTheModuleProxyPath(t *testing.T) {
 	object := gomodobject.New(zipName, true)
 
@@ -56,8 +56,7 @@ func TestModuleIsSelfAuthenticating(t *testing.T) {
 			http.Header{gomodobject.PrivateHeader: {"true"}}, "", false, false},
 		{"MissingPrivate", private.Key,
 			http.Header{gomodobject.NameHeader: {zipName}}, "", false, false},
-		// A relabelled object is no longer stored at the key its metadata implies,
-		// which is what makes the claim unforgeable.
+		// A relabelled object no longer sits at the key its metadata implies, making the claim unforgeable.
 		{"RelabelledName", private.Key, relabelled.Headers(), "", false, false},
 		{"WrongKey", cache.NewKey("elsewhere"), private.Headers(), "", false, false},
 		// Fails closed: an unreadable claim must not read as public.

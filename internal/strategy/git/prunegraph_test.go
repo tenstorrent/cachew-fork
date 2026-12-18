@@ -17,11 +17,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 )
 
-// TestPruneJobRepairsStaleCommitGraph covers the ordering behind the incident:
-// the prune deletes the objects an upstream ref deletion orphaned, while the
-// commit-graph written before it keeps indexing them. The scheduled prune has to
-// leave the graph describing only what survived, because nothing else in the
-// fetch or repack path ever rebuilds it.
+// TestPruneJobRepairsStaleCommitGraph covers prune deleting orphaned objects that an older commit-graph still indexes.
+//
+// The scheduled prune has to leave the graph describing only what survived, because nothing else in the fetch or
+// repack path ever rebuilds it.
 func TestPruneJobRepairsStaleCommitGraph(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{Level: "error"})
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -45,13 +44,11 @@ func TestPruneJobRepairsStaleCommitGraph(t *testing.T) {
 
 	repo, err := manager.GetOrCreate(ctx, "https://example.test/org/repo")
 	assert.NoError(t, err)
-	// GetOrCreate normalises the URL to a mirror path; seed that path as a bare
-	// repo pointed at the local upstream so the test needs no network.
+	// Seed GetOrCreate's mirror path as a bare repo pointed at the local upstream so the test needs no network.
 	assert.NoError(t, os.MkdirAll(repo.Path(), 0o755))
 	gitAt(t, repo.Path(), "init", "--bare", "-q")
 	assert.NoError(t, setRemoteURL(t, repo.Path(), upstreamPath))
-	// Clone is what normally applies cachew's mirror config, so reproduce the
-	// commit-graph settings it installs here.
+	// Clone normally applies cachew's mirror config, so reproduce its commit-graph settings here.
 	gitAt(t, repo.Path(), "config", "core.commitGraph", "true")
 	gitAt(t, repo.Path(), "config", "gc.writeCommitGraph", "true")
 	gitAt(t, repo.Path(), "config", "fetch.writeCommitGraph", "true")
@@ -59,18 +56,17 @@ func TestPruneJobRepairsStaleCommitGraph(t *testing.T) {
 	gitAt(t, repo.Path(), "config", "remote.origin.fetch", "+refs/*:refs/*")
 	assert.NoError(t, repo.Fetch(ctx))
 
-	// Index the branch that is about to be deleted, then delete it upstream and
-	// fetch with prune, which is how a mirror is left holding a commit-graph that
-	// names objects it no longer has.
+	// Index the branch, then delete it upstream and fetch with prune.
+	//
+	// This is how a mirror is left holding a commit-graph that names objects it no longer has.
 	gitAt(t, repo.Path(), "commit-graph", "write", "--reachable")
 	featureOID := gitAt(t, workPath, "rev-parse", "feature")
 	gitAt(t, workPath, "push", "origin", ":feature")
 	assert.NoError(t, repo.Fetch(ctx))
 	gitAt(t, repo.Path(), "reflog", "expire", "--expire=now", "--all")
-	// The fetch above runs with fetch.writeCommitGraph, so it refreshes the graph
-	// and the object still exists. Prune is what strands the graph, and the prune
-	// job under test is a second one: the first is deliberately run without its
-	// graph repair so the test starts from the state production was in.
+	// The fetch refreshes the graph and the object still exists; prune is what strands it.
+	//
+	// This first prune deliberately skips the graph repair so the test starts from the state production was in.
 	gitAt(t, repo.Path(), "-c", "gc.auto=0", "repack", "-a", "-d", "-q")
 	gitAt(t, repo.Path(), "-c", "gc.auto=0", "prune", "--expire=now")
 	assert.False(t, objectPresentAt(t, repo.Path(), featureOID),
@@ -92,9 +88,9 @@ func TestPruneJobRepairsStaleCommitGraph(t *testing.T) {
 		"repairing the index must not resurrect the pruned object")
 }
 
-// newUpstreamWithOrphanableBranch builds a bare upstream plus its work tree. The
-// feature branch is an orphan so deleting it leaves a genuinely unreachable
-// commit rather than one still reachable from the default branch.
+// newUpstreamWithOrphanableBranch builds a bare upstream plus its work tree.
+//
+// The feature branch is an orphan so deleting it leaves a genuinely unreachable commit.
 func newUpstreamWithOrphanableBranch(t *testing.T, dir string) (upstreamPath, workPath string) {
 	t.Helper()
 	workPath = filepath.Join(dir, "work")
@@ -140,8 +136,6 @@ func gitAt(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-// setRemoteURL points the mirror's origin at the test's local upstream, so the
-// clone and fetches need no network.
 func setRemoteURL(t *testing.T, repoPath, upstreamPath string) error {
 	t.Helper()
 	// #nosec G204 - both paths are test-owned temp paths

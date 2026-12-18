@@ -12,11 +12,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// buildStaleCommitGraph leaves the mirror with a commit-graph that names an
-// object a prune deleted, which is the state production hit: upstream deletes a
-// ref, the mirror prunes the now-unreachable object, and the graph written
-// before that prune keeps indexing it.
-func buildStaleCommitGraph(t *testing.T, repo *Repository, upstreamPath string) string {
+// buildStaleCommitGraph leaves the mirror with a commit-graph naming an object a prune deleted.
+//
+// This is the state production hit: upstream deletes a ref, the mirror prunes the object, the older graph still indexes it.
+func buildStaleCommitGraph(t *testing.T, repo *Repository, upstreamPath string) string { //nolint:privatedoc // ties the fixture to the production failure
 	t.Helper()
 
 	gitOutput(t, repo.path, "commit-graph", "write", "--reachable")
@@ -28,9 +27,8 @@ func buildStaleCommitGraph(t *testing.T, repo *Repository, upstreamPath string) 
 	return orphaned
 }
 
-// commitGraphVerifies reports whether the commit-graph still resolves cleanly,
-// which is the same check a serving read performs.
-func commitGraphVerifies(t *testing.T, repoPath string) bool {
+// commitGraphVerifies reports whether the commit-graph resolves cleanly, the same check a serving read performs.
+func commitGraphVerifies(t *testing.T, repoPath string) bool { //nolint:privatedoc // ties the check to the serving path
 	t.Helper()
 	return exec.Command("git", "-C", repoPath, "commit-graph", "verify").Run() == nil //nolint:gosec // test-owned temp path
 }
@@ -51,9 +49,9 @@ func TestRewriteCommitGraphDropsPrunedCommits(t *testing.T) {
 		"repairing the index must not resurrect the pruned object")
 }
 
-// TestRewriteCommitGraphReportsTimeout ensures the rewrite is bounded by the
-// caller's context: it runs inline on the request path, so a mirror with a huge
-// history must not hold the request open indefinitely.
+// TestRewriteCommitGraphReportsTimeout ensures the rewrite is bounded by the caller's context.
+//
+// It runs inline on the request path, so a mirror with a huge history must not hold the request open indefinitely.
 func TestRewriteCommitGraphReportsTimeout(t *testing.T) {
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	repo, upstreamPath := newClonedTestRepo(t, testRepoConfig())

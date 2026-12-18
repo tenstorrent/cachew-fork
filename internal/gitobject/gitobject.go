@@ -1,10 +1,7 @@
-// Package gitobject derives the cache keys and object metadata for the
-// artefacts the git strategy caches on behalf of an upstream repository.
+// Package gitobject derives cache keys and metadata for the git strategy's cached artefacts.
 //
-// It lives outside internal/strategy/git because the generic object API in
-// internal/strategy must recover the repository a cached object belongs to in
-// order to authorize reads of it, and internal/strategy/git imports
-// internal/strategy, so the dependency cannot run the other way.
+// It lives outside internal/strategy/git because internal/strategy needs it to authorize
+// object reads, and internal/strategy/git imports internal/strategy.
 package gitobject
 
 import (
@@ -14,31 +11,25 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 )
 
-// Namespace is the cache namespace the git strategy's objects live in. It is
-// the strategy's registered name, which is what the strategy registry
-// namespaces a strategy's cache by.
+// Namespace is the git strategy's cache namespace: its registered name, which the registry namespaces by.
 const Namespace = "git"
 
 const (
-	// UpstreamHeader is object metadata carrying the upstream repository URL an
-	// object was cached for.
+	// UpstreamHeader is object metadata carrying the upstream repository URL an object was cached for.
 	UpstreamHeader = "X-Cachew-Git-Upstream"
-	// KindHeader is object metadata carrying the key suffix identifying which
-	// artefact of that repository an object holds.
+	// KindHeader is object metadata carrying the key suffix identifying which artefact an object holds.
 	KindHeader = "X-Cachew-Git-Object"
 )
 
-// MetadataHeaders are the object metadata headers this package owns. Callers
-// that persist client-supplied metadata must strip them, so that a client
-// cannot assert a repository of its own choosing.
+// MetadataHeaders are the object metadata headers this package owns.
+//
+// Callers persisting client-supplied metadata must strip them so a client cannot claim a repository.
 var MetadataHeaders = []string{UpstreamHeader, KindHeader} //nolint:gochecknoglobals
 
-// An Object is the cache key of one repository artefact paired with the
-// metadata recording the repository it belongs to.
+// An Object is a repository artefact's cache key paired with metadata recording its repository.
 //
-// Key and metadata are produced together so a caller cannot write a git object
-// without also recording its repository, which is what makes authorizing reads
-// of that object possible at all.
+// Key and metadata are produced together so no git object is written without the repository
+// that authorizing reads of it depends on.
 type Object struct {
 	// Key is the object's cache key.
 	Key cache.Key
@@ -57,8 +48,7 @@ func MirrorSnapshot(upstreamURL string) Object { return newObject(upstreamURL, "
 // LFSSnapshot is the archive of a repository's fetched Git LFS objects.
 func LFSSnapshot(upstreamURL string) Object { return newObject(upstreamURL, "lfs-snapshot") }
 
-// Bundle is the git bundle carrying the commits between baseCommit and a
-// repository's HEAD.
+// Bundle is the git bundle carrying the commits between baseCommit and a repository's HEAD.
 func Bundle(upstreamURL, baseCommit string) Object {
 	return newObject(upstreamURL, "bundle."+baseCommit)
 }
@@ -67,8 +57,7 @@ func newObject(upstreamURL, kind string) Object {
 	return Object{Key: cache.NewKey(upstreamURL + "." + kind), Upstream: upstreamURL, Kind: kind}
 }
 
-// Headers returns the object metadata recording this object's repository,
-// merged over any headers the caller supplies.
+// Headers returns the metadata recording this object's repository, merged over any caller headers.
 func (o Object) Headers(base ...http.Header) http.Header {
 	headers := http.Header{}
 	for _, h := range base {
@@ -79,17 +68,10 @@ func (o Object) Headers(base ...http.Header) http.Header {
 	return headers
 }
 
-// Repository returns the upstream repository URL a cached object belongs to,
-// and whether that could be established at all.
+// Repository returns the upstream repository URL a cached object belongs to, if it can be established.
 //
-// The recorded claim is self-authenticating. Keys are the unsalted hash of
-// upstream and kind, so recomputing the key from the metadata proves the
-// metadata describes this particular object: an attacker cannot relabel a
-// private repository's snapshot as belonging to a public repository to escape
-// authorization, because the relabelled object would no longer be stored at the
-// key its metadata implies. Objects whose metadata is absent or does not
-// reproduce their key have no recoverable repository, and callers must fail
-// closed on them rather than guess.
+// Keys hash upstream and kind, so metadata that reproduces the key cannot relabel a private object as
+// public. Otherwise ok is false and callers must fail closed.
 func Repository(key cache.Key, headers http.Header) (upstreamURL string, ok bool) {
 	upstream := headers.Get(UpstreamHeader)
 	kind := headers.Get(KindHeader)

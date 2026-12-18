@@ -40,8 +40,7 @@ type memoryEntry struct {
 	data      []byte
 	expiresAt time.Time
 	headers   http.Header
-	// UnixNano. Atomic so the read paths can record a hit while holding only Memory.mu's read lock, rather than
-	// serialising every reader on the write lock.
+	// UnixNano; atomic so readers record hits under Memory.mu's read lock instead of serialising on the write lock.
 	lastAccessedAt atomic.Int64
 }
 
@@ -56,12 +55,10 @@ type Memory struct {
 	currentSize *atomic.Int64
 }
 
-// NewMemory creates a new in-memory [Cache].
+// NewMemory creates a new in-memory [Cache] that evicts least recently accessed entries (Stat and Open count) when full.
 //
-// This [Cache] implementation holds cache entries in process memory. If total usage would exceed the limit, entries
-// are evicted least recently accessed first, where reads via Stat and Open count as accesses. Expired entries are not
-// reclaimed eagerly; they are reported as missing and evicted once space is needed. The implementation is safe for
-// concurrent use within a single Go process, but entries do not survive a restart.
+// Expired entries are not reclaimed eagerly; they read as missing and are evicted once space is needed.
+// Entries do not survive a restart.
 func NewMemory(ctx context.Context, config MemoryConfig) (*Memory, error) {
 	if config.MaxTTL == 0 {
 		config.MaxTTL = time.Hour
@@ -344,9 +341,9 @@ func (w *memoryWriter) Close() error {
 		oldSize = int64(len(oldEntry.data))
 	}
 
-	// Evict entries if needed to make room. evictOldest may itself evict the entry we're about to
-	// overwrite (it's still present in nsEntries with its old size); if so, its size was already
-	// subtracted from currentSize there, so we must not subtract oldSize again below.
+	// evictOldest may evict the entry being overwritten, already subtracting its size from currentSize.
+	//
+	// In that case oldSize must not be subtracted again below.
 	selfStillPresent := true
 	if limitBytes > 0 {
 		neededSpace := w.cache.currentSize.Load() - oldSize + newSize - limitBytes

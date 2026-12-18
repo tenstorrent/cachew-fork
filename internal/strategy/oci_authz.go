@@ -26,7 +26,6 @@ const OCITargetHeader = "X-Cachew-Oci-Target"
 // ociNamespace is the cache namespace of the oci strategy's objects: its registered name.
 const ociNamespace = "oci"
 
-// newOCIAuthorizer returns an Authorizer for OCI repositories, trusting a client's grant for grantTTL.
 func newOCIAuthorizer(grantTTL time.Duration) *repoauthz.Authorizer {
 	return repoauthz.NewProbeAuthorizer(nil, probeOCIRepository, 0, grantTTL)
 }
@@ -34,7 +33,7 @@ func newOCIAuthorizer(grantTTL time.Duration) *repoauthz.Authorizer {
 // ociTarget is the single derivation of the authorization target naming repository on upstream.
 //
 // Routes and the object API share it so the repository authorized is always the repository served.
-func ociTarget(upstream *url.URL, repository string) string {
+func ociTarget(upstream *url.URL, repository string) string { //nolint:privatedoc // explains why there is one derivation
 	return upstream.Scheme + "://" + upstream.Host + "/" + repository
 }
 
@@ -61,9 +60,8 @@ func parseOCITarget(target string) (name.Repository, error) {
 
 // probeOCIRepository proves read access to a repository by listing its tags with the given credentials.
 //
-// It runs the registry's own token flow, so a Basic credential is exchanged at the upstream realm exactly as a docker
-// client would, and a Bearer credential is presented as-is. Only a 200 grants; refusals at the token endpoint or the
-// registry deny rather than error, so an anonymous probe of a private repository reads as "requires auth".
+// It runs the registry's token flow as a docker client would. Only a 200 grants; token-endpoint or registry refusals
+// deny rather than error, so an anonymous probe of a private repository reads as "requires auth".
 func probeOCIRepository(ctx context.Context, client *http.Client, target, authorization string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, repoauthz.ProbeTimeout)
 	defer cancel()
@@ -115,7 +113,7 @@ func probeOCIRepository(ctx context.Context, client *http.Client, target, author
 // ociProbeRefusal turns a token-flow refusal into a denial, keeping anything else as an error that fails closed.
 //
 // 404 is a refusal, not an error: registries answer it for private repositories to hide that they exist.
-func ociProbeRefusal(err error) error {
+func ociProbeRefusal(err error) error { //nolint:privatedoc // explains why 404 is a refusal
 	if terr, ok := errors.AsType[*transport.Error](err); ok {
 		switch terr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
@@ -157,7 +155,7 @@ func ociAuthenticator(authorization string) (authn.Authenticator, bool) {
 //
 // Every pull is gated before the cache is consulted: cachew pulls with its own credentials, so cached private content
 // would otherwise reach any client. private reports whether the repository requires authentication.
-func (o *OCI) authorize(w http.ResponseWriter, r *http.Request, repository string) (private, ok bool) {
+func (o *OCI) authorize(w http.ResponseWriter, r *http.Request, repository string) (private, ok bool) { //nolint:privatedoc // explains why pulls are gated before the cache
 	if o.disableAuthz {
 		return false, true
 	}
@@ -176,7 +174,6 @@ func (o *OCI) authorize(w http.ResponseWriter, r *http.Request, repository strin
 	return outcome == repoauthz.OutcomeAllowed, true
 }
 
-// respondOCIDenial writes a denial in the Distribution API's error format, which docker clients display.
 func respondOCIDenial(w http.ResponseWriter, outcome repoauthz.Outcome) {
 	status, code, message := http.StatusServiceUnavailable, "UNAVAILABLE", "upstream authorization check failed"
 	switch outcome {

@@ -19,9 +19,9 @@ import (
 
 const mib = 1024 * 1024
 
-// The deployed configmap renders these keys verbatim, and cachewd refuses to
-// start on an unknown key, so a typo in an hcl tag takes the service down. This
-// pins the wire names.
+// Pins the wire names of the storage budget config keys.
+//
+// The deployed configmap renders them verbatim and cachewd refuses unknown keys, so a typo takes the service down.
 func TestStorageBudgetConfigKeys(t *testing.T) {
 	var cfg Config
 	assert.NoError(t, hcl.Unmarshal([]byte(
@@ -30,17 +30,16 @@ func TestStorageBudgetConfigKeys(t *testing.T) {
 	assert.Equal(t, 10240, cfg.StorageMinCacheMB)
 	assert.Equal(t, 15*time.Minute, cfg.StorageScanInterval)
 
-	// Defaults must leave the budget off, so an upgrade that does not set it
-	// behaves as before.
+	// Defaults must leave the budget off, so an upgrade that does not set it behaves as before.
 	var defaults Config
 	assert.NoError(t, hcl.Unmarshal(nil, &defaults))
 	assert.Equal(t, 0, defaults.StorageLimitMB)
 	assert.Equal(t, 5120, defaults.StorageMinCacheMB)
 }
 
-// The budget arithmetic assumes non-negative inputs and an enforcement pass.
-// Configurations that break either leave both components unbounded, which is
-// worse than the budget being off, so they are rejected at startup.
+// Configurations the budget arithmetic cannot handle are rejected at startup.
+//
+// Negative inputs or no enforcement pass leave both components unbounded, worse than the budget being off.
 func TestStorageBudgetConfigValidation(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -67,8 +66,7 @@ func TestStorageBudgetConfigValidation(t *testing.T) {
 	}
 }
 
-// budgetCacheLimitMB is the configured limit in every budget test, so an
-// assertion that lands on it is asserting the cap, not the arithmetic.
+// budgetCacheLimitMB is the configured limit in every budget test, so an assertion that lands on it is asserting the cap, not the arithmetic.
 const budgetCacheLimitMB = 100
 
 func TestEvictionDefersQueuedColdPreparation(t *testing.T) {
@@ -99,8 +97,7 @@ func TestEvictionDefersQueuedColdPreparation(t *testing.T) {
 	}
 }
 
-// The dashboard queries these names literally, and the Prometheus exporter
-// derives them from the instrument's unit as well as its name, so pin them.
+// The dashboard queries these names literally, and the Prometheus exporter derives them from the instrument's unit as well as its name, so pin them.
 func TestMirrorEvictionMetricSeriesNames(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 
@@ -146,8 +143,7 @@ func newBudgetDiskCacheWithLimit(ctx context.Context, t *testing.T, limitMB int)
 		Root:    t.TempDir(),
 		LimitMB: limitMB,
 		MaxTTL:  time.Hour,
-		// Enforcement drives eviction explicitly. A ticker would add only timing
-		// noise.
+		// Enforcement drives eviction explicitly. A ticker would add only timing noise.
 		EvictInterval: time.Hour,
 	})
 	assert.NoError(t, err)
@@ -155,8 +151,7 @@ func newBudgetDiskCacheWithLimit(ctx context.Context, t *testing.T, limitMB int)
 	return c
 }
 
-// The object cache gets what the mirrors leave, which is what makes the two
-// share one budget instead of two independent limits with an unbounded sum.
+// The object cache gets what the mirrors leave, which is what makes the two share one budget instead of two independent limits with an unbounded sum.
 func TestEnforceStorageBudgetGivesCacheTheRemainder(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	disk := newBudgetDiskCache(ctx, t)
@@ -176,8 +171,7 @@ func TestEnforceStorageBudgetGivesCacheTheRemainder(t *testing.T) {
 	assert.Equal(t, int64(40*mib), disk.SizeLimit())
 }
 
-// Mirrors take priority, but must not starve the cache. Below the floor every
-// request is a cold miss, which defeats the point of the cache.
+// Mirrors take priority, but must not starve the cache. Below the floor every request is a cold miss, which defeats the point of the cache.
 func TestEnforceStorageBudgetHoldsCacheFloor(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	disk := newBudgetDiskCache(ctx, t)
@@ -185,8 +179,7 @@ func TestEnforceStorageBudgetHoldsCacheFloor(t *testing.T) {
 	s := &Strategy{
 		ctx:   ctx,
 		cache: disk,
-		// Mirrors over the ceiling send enforcement into reclamation. With no
-		// mirrors to reclaim it finds nothing, which is the path under test.
+		// Mirrors over the ceiling send enforcement into reclamation. With no mirrors to reclaim it finds nothing, which is the path under test.
 		cloneManager: newDiscoveredMirrorManager(ctx, t, 0),
 		storage:      newStorageMetrics(),
 		config:       Config{StorageLimitMB: 100, StorageMinCacheMB: 10},
@@ -197,8 +190,7 @@ func TestEnforceStorageBudgetHoldsCacheFloor(t *testing.T) {
 	assert.Equal(t, int64(10*mib), disk.SizeLimit())
 }
 
-// The last resort: with the cache at its floor and the mirrors still over
-// budget, mirrors are deleted least recently served first until they fit.
+// The last resort: with the cache at its floor and the mirrors still over budget, mirrors are deleted least recently served first until they fit.
 func TestEnforceStorageBudgetReclaimsMirrors(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 3)
@@ -226,8 +218,7 @@ func TestEnforceStorageBudgetReclaimsMirrors(t *testing.T) {
 		config:       Config{StorageLimitMB: 100, StorageMinCacheMB: 10},
 	}
 
-	// Ceiling is 90 MiB. Three 40 MiB mirrors total 120 MiB, so exactly one
-	// eviction brings them to 80 MiB and under.
+	// Ceiling is 90 MiB. Three 40 MiB mirrors total 120 MiB, so exactly one eviction brings them to 80 MiB and under.
 	sizes := map[string]int64{}
 	for _, repo := range all {
 		sizes[repo.UpstreamURL()] = 40 * mib
@@ -239,8 +230,7 @@ func TestEnforceStorageBudgetReclaimsMirrors(t *testing.T) {
 	assert.NotZero(t, cm.Get(newest.UpstreamURL()), "most recently served mirror should survive")
 }
 
-// A mirror being read must not be deleted under the client, however far over
-// budget the mirrors are.
+// A mirror being read must not be deleted under the client, however far over budget the mirrors are.
 func TestReclaimMirrorsSkipsMirrorBeingServed(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 1)
@@ -268,8 +258,7 @@ func TestReclaimMirrorsSkipsMirrorBeingServed(t *testing.T) {
 	assert.Equal(t, 1, len(cm.All()), "a mirror with a live serve reservation must not be reclaimed")
 }
 
-// A zero budget leaves each component on its own configured limit, so upgrading
-// without setting storage-limit-mb changes nothing.
+// A zero budget leaves each component on its own configured limit, so upgrading without setting storage-limit-mb changes nothing.
 func TestEnforceStorageBudgetDisabled(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	disk := newBudgetDiskCache(ctx, t)
@@ -285,8 +274,7 @@ func TestEnforceStorageBudgetDisabled(t *testing.T) {
 	assert.Equal(t, int64(100*mib), disk.SizeLimit(), "a disabled budget must not touch the cache limit")
 }
 
-// A floor larger than the whole budget is a misconfiguration. Clamping keeps the
-// budget enforceable instead of unsatisfiable.
+// A floor larger than the whole budget is a misconfiguration. Clamping keeps the budget enforceable instead of unsatisfiable.
 func TestEnforceStorageBudgetClampsOversizedFloor(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	disk := newBudgetDiskCache(ctx, t)
@@ -294,8 +282,7 @@ func TestEnforceStorageBudgetClampsOversizedFloor(t *testing.T) {
 	s := &Strategy{
 		ctx:   ctx,
 		cache: disk,
-		// The clamp leaves the mirrors a ceiling of zero, so enforcement reaches
-		// reclamation and needs a manager to ask.
+		// The clamp leaves the mirrors a ceiling of zero, so enforcement reaches reclamation and needs a manager to ask.
 		cloneManager: newDiscoveredMirrorManager(ctx, t, 0),
 		storage:      newStorageMetrics(),
 		config:       Config{StorageLimitMB: 50, StorageMinCacheMB: 200},
@@ -305,9 +292,9 @@ func TestEnforceStorageBudgetClampsOversizedFloor(t *testing.T) {
 	assert.Equal(t, int64(50*mib), disk.SizeLimit(), "cache share is capped by the whole budget")
 }
 
-// A cache configured smaller than the floor can never fill it, so reserving the
-// floor would hold back space only the mirrors can use, and delete mirrors that
-// do fit the budget.
+// A cache configured smaller than the floor can never fill it.
+//
+// Reserving the floor would hold back space only the mirrors can use, and delete mirrors that fit.
 func TestEnforceStorageBudgetReservesOnlyWhatTheCacheCanHold(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 1)
@@ -327,17 +314,16 @@ func TestEnforceStorageBudgetReservesOnlyWhatTheCacheCanHold(t *testing.T) {
 		config:       Config{StorageLimitMB: 100, StorageMinCacheMB: 50},
 	}
 
-	// The mirror sits between the ceiling the floor would impose (50 MiB) and the
-	// one the cache's own 10 MiB limit justifies (90 MiB).
+	// The mirror sits between the ceiling the floor would impose (50 MiB) and the one the cache's own 10 MiB limit justifies (90 MiB).
 	s.enforceStorageBudget(ctx, map[string]int64{cm.All()[0].UpstreamURL(): 85 * mib}, 85*mib)
 
 	assert.Equal(t, int64(10*mib), disk.SizeLimit(), "the cache cannot be raised past its configured limit")
 	assert.Equal(t, 1, len(cm.All()), "a mirror fitting the budget must not be reclaimed for space the cache cannot use")
 }
 
-// A zero floor means "the mirrors may take everything". The cache must really
-// be squeezed to nothing, not keep its previous, larger limit while the mirrors
-// are sized as if it had shrunk.
+// A zero floor means "the mirrors may take everything".
+//
+// The cache must really shrink, not keep its larger limit while mirrors are sized as if it had.
 func TestEnforceStorageBudgetSqueezesCacheToNothingWithZeroFloor(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	disk := newBudgetDiskCache(ctx, t)
@@ -354,9 +340,9 @@ func TestEnforceStorageBudgetSqueezesCacheToNothingWithZeroFloor(t *testing.T) {
 	assert.True(t, disk.SizeLimit() < 100*mib, "cache must not keep its configured limit once the mirrors fill the budget")
 }
 
-// An S3-only deployment has no local limit to reassign, so the budget bounds
-// only the mirrors, and all of it is theirs: the cache floor would reserve space
-// nothing local can use.
+// An S3-only deployment has no local limit to reassign, so the whole budget is the mirrors'.
+//
+// The cache floor would reserve space nothing local can use.
 func TestEnforceStorageBudgetWithoutAdjustableCache(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 1)
@@ -375,15 +361,13 @@ func TestEnforceStorageBudgetWithoutAdjustableCache(t *testing.T) {
 		config:       Config{StorageLimitMB: 100, StorageMinCacheMB: 10},
 	}
 
-	// Between the mirror ceiling the floor would impose (90 MiB) and the budget
-	// itself, so reserving the floor would reclaim a mirror that fits.
+	// Between the mirror ceiling the floor would impose (90 MiB) and the budget itself, so reserving the floor would reclaim a mirror that fits.
 	s.enforceStorageBudget(ctx, map[string]int64{cm.All()[0].UpstreamURL(): 95 * mib}, 95*mib)
 
 	assert.Equal(t, 1, len(cm.All()), "mirrors fitting the whole budget must not be reclaimed for an unusable cache floor")
 }
 
-// Reclamation walks mirrors least recently served first, so a repository in use
-// is the last deleted.
+// Reclamation walks mirrors least recently served first, so a repository in use is the last deleted.
 func TestMirrorsByLastServedOrdersLeastRecentFirst(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	cm := newDiscoveredMirrorManager(ctx, t, 3)

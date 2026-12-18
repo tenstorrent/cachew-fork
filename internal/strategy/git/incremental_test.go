@@ -31,8 +31,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/strategy/git"
 )
 
-// fakeUpstreamMarker is the distinctive body returned by the fake upstream server
-// in E2E fallback scenarios so we can assert the client received it.
+// fakeUpstreamMarker is the fake upstream's distinctive body, so E2E fallback tests can assert the client received it.
 const fakeUpstreamMarker = "FAKE-UPSTREAM-RESPONSE"
 
 type fetchPhaseContext struct {
@@ -47,8 +46,6 @@ func (c *fetchPhaseContext) Value(key any) any {
 	return c.Context.Value(key)
 }
 
-// countingFakeUpstream returns a fake upstream httptest.Server that counts every
-// request and responds with fakeUpstreamMarker, plus its hit counter.
 func countingFakeUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
@@ -62,9 +59,7 @@ func countingFakeUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	return srv, &hits
 }
 
-// redirectToFakeTransport is an http.RoundTripper that redirects every request
-// to fakeBaseURL (scheme+host), counting each redirect. It is used in E2E
-// tests to intercept calls that serveReadyRepo would forward to upstream.
+// redirectToFakeTransport redirects and counts every request, intercepting what serveReadyRepo forwards upstream.
 type redirectToFakeTransport struct {
 	fakeBaseURL string
 	inner       http.RoundTripper
@@ -80,10 +75,8 @@ func (rt *redirectToFakeTransport) RoundTrip(req *http.Request) (*http.Response,
 	return rt.inner.RoundTrip(req) //nolint:wrapcheck
 }
 
-// buildCompleteUploadPackBody produces a complete v0 upload-pack negotiation
-// body: want lines, flush packet, then a "done" line. Without the trailing
-// done, git upload-pack waits for more negotiation and the request hangs.
-func buildCompleteUploadPackBody(oids ...string) []byte {
+// buildCompleteUploadPackBody ends with "done", without which git upload-pack waits for more negotiation and hangs.
+func buildCompleteUploadPackBody(oids ...string) []byte { //nolint:privatedoc // explains the trailing done
 	var b strings.Builder
 	for _, oid := range oids {
 		b.WriteString(pkt("want " + oid + "\n"))
@@ -93,17 +86,13 @@ func buildCompleteUploadPackBody(oids ...string) []byte {
 	return []byte(b.String())
 }
 
-// buildV0UploadPackBodyWithNULCaps produces a real protocol-v0 first-want line
-// (capabilities after a NUL) plus done, matching gitprotocol-pack(5).
 func buildV0UploadPackBodyWithNULCaps(oid string) []byte {
 	first := "want " + oid + "\x00multi_ack side-band-64k agent=git/2.45\n"
 	return []byte(pkt(first) + flushPkt + pkt("done\n"))
 }
 
-// newLoggingServer wraps handler in a middleware that injects the ctx logger
-// into each request context before dispatching. This is required because
-// handleRequest calls logging.FromContext which panics if no logger is present.
-func newLoggingServer(ctx context.Context, handler http.Handler) *httptest.Server {
+// newLoggingServer injects the ctx logger into each request, since handleRequest's logging.FromContext panics without one.
+func newLoggingServer(ctx context.Context, handler http.Handler) *httptest.Server { //nolint:privatedoc // explains why the logger is injected
 	wrapper := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(logging.ContextWithLogger(r.Context(), logging.FromContext(ctx)))
 		handler.ServeHTTP(w, r)
@@ -111,14 +100,12 @@ func newLoggingServer(ctx context.Context, handler http.Handler) *httptest.Serve
 	return httptest.NewServer(wrapper)
 }
 
-// e2eUpstreamHost keeps checkRefsStale hermetic: git ls-remote against
-// 127.0.0.1 fails instantly with connection-refused instead of real I/O.
+// e2eUpstreamHost keeps checkRefsStale hermetic: ls-remote against it fails instantly with connection-refused.
 const e2eUpstreamHost = "127.0.0.1"
 
-// setupE2EStrategy creates a git strategy wired to a real http.ServeMux and
-// returns the strategy plus its test server. mirrorRoot must already contain the
-// mirror directory tree that RepoPathFromURL resolves the upstream URL to, built
-// under e2eUpstreamHost.
+// setupE2EStrategy creates a git strategy wired to a real http.ServeMux, returning it and its test server.
+//
+// mirrorRoot must already contain the mirror tree RepoPathFromURL resolves to, built under e2eUpstreamHost.
 func setupE2EStrategy(ctx context.Context, t *testing.T, mirrorRoot string, cfg git.Config) (*git.Strategy, *httptest.Server) {
 	t.Helper()
 	// See newTestStrategyForMirror: avoids authorizing against the unreachable fake upstream.
@@ -151,8 +138,6 @@ func postUploadPack(ctx context.Context, serverURL, repoPath string, body []byte
 	return client.Do(req)
 }
 
-// buildUploadPackBody produces a minimal v0 upload-pack body with the given
-// want OIDs.
 func buildUploadPackBody(oids ...string) []byte {
 	var b strings.Builder
 	for _, oid := range oids {
@@ -162,9 +147,8 @@ func buildUploadPackBody(oids ...string) []byte {
 	return []byte(b.String())
 }
 
-// buildLsRefsBody produces a v2 ls-refs body: a ref advertisement request that
-// carries no wants, so it reaches the incremental decision point without engaging it.
-func buildLsRefsBody() []byte {
+// buildLsRefsBody has no wants, so it reaches the incremental decision point without engaging it.
+func buildLsRefsBody() []byte { //nolint:privatedoc // explains why ls-refs is used
 	return []byte(pkt("command=ls-refs\n") + delimPkt + pkt("peel\n") + flushPkt)
 }
 
@@ -176,14 +160,10 @@ const (
 	operationsMetric          = "cachew.git.operations_total"
 )
 
-// setupMetricsReader points the global OTel meter provider at a manual reader
-// for the duration of the test, restoring the previous provider afterwards.
-// Tests in this package never run in parallel, so swapping the global is safe.
+// setupMetricsReader swaps the global meter provider for a manual reader; safe as this package's tests aren't parallel.
 //
-// Must be called before the strategy is constructed: newGitMetrics resolves its
-// meter once, at construction time, and a meter from the default no-op provider
-// silently discards everything recorded through it.
-func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader {
+// Call it before constructing the strategy: newGitMetrics resolves its meter once, and a no-op meter discards everything.
+func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader { //nolint:privatedoc // documents a call-order requirement
 	t.Helper()
 	prev := otel.GetMeterProvider()
 	reader := sdkmetric.NewManualReader()
@@ -199,9 +179,8 @@ func collectMetrics(ctx context.Context, t *testing.T, reader *sdkmetric.ManualR
 	return rm
 }
 
-// metricAggregation returns the aggregation exported under name, or nil when the
-// instrument recorded nothing. The SDK omits untouched instruments.
-func metricAggregation(rm metricdata.ResourceMetrics, name string) metricdata.Aggregation {
+// metricAggregation returns nil when the instrument recorded nothing, because the SDK omits untouched instruments.
+func metricAggregation(rm metricdata.ResourceMetrics, name string) metricdata.Aggregation { //nolint:privatedoc // explains the nil result
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
 			if m.Name == name {
@@ -212,8 +191,6 @@ func metricAggregation(rm metricdata.ResourceMetrics, name string) metricdata.Ag
 	return nil
 }
 
-// counterPoints returns the int64 counter points under name whose attributes
-// match want exactly.
 func counterPoints(rm metricdata.ResourceMetrics, name string, want attribute.Set) []metricdata.DataPoint[int64] {
 	sum, ok := metricAggregation(rm, name).(metricdata.Sum[int64])
 	if !ok {
@@ -228,8 +205,6 @@ func counterPoints(rm metricdata.ResourceMetrics, name string, want attribute.Se
 	return out
 }
 
-// histogramPoints returns the float64 histogram points under name whose
-// attributes match want exactly.
 func histogramPoints(rm metricdata.ResourceMetrics, name string, want attribute.Set) []metricdata.HistogramDataPoint[float64] {
 	hist, ok := metricAggregation(rm, name).(metricdata.Histogram[float64])
 	if !ok {
@@ -244,8 +219,6 @@ func histogramPoints(rm metricdata.ResourceMetrics, name string, want attribute.
 	return out
 }
 
-// metricPointCount reports how many points name exported across all attribute
-// sets; zero when the instrument never recorded.
 func metricPointCount(rm metricdata.ResourceMetrics, name string) int {
 	switch d := metricAggregation(rm, name).(type) {
 	case metricdata.Sum[int64]:
@@ -257,10 +230,9 @@ func metricPointCount(rm metricdata.ResourceMetrics, name string) int {
 	}
 }
 
-// assertIncrementalServeMetrics asserts that a single engaged request against repo
-// recorded one serve, one fetch duration and one engaged=true eligibility
-// point. fetched says whether real fetch work happened, in which case the
-// duration must be non-zero; a local_hit can legitimately round to zero.
+// assertIncrementalServeMetrics asserts one engaged request recorded one serve, fetch duration and eligibility point.
+//
+// fetched requires a non-zero duration; a local_hit can legitimately round to zero.
 func assertIncrementalServeMetrics(ctx context.Context, t *testing.T, reader *sdkmetric.ManualReader, outcome, repo string, fetched bool) {
 	t.Helper()
 	rm := collectMetrics(ctx, t, reader)
@@ -283,8 +255,6 @@ func assertIncrementalServeMetrics(ctx context.Context, t *testing.T, reader *sd
 	assertIncrementalEligible(t, rm, repo, true)
 }
 
-// assertIncrementalEligible asserts exactly one eligibility point for repo with the
-// given engaged value.
 func assertIncrementalEligible(t *testing.T, rm metricdata.ResourceMetrics, repo string, engaged bool) {
 	t.Helper()
 	eligible := counterPoints(rm, incrementalEligibleMetric, attribute.NewSet(
@@ -429,11 +399,7 @@ func TestIsUploadPackPost(t *testing.T) {
 	}
 }
 
-// setupMirrorWithUpstream creates:
-//   - a non-bare upstream git repo at upstreamPath with one commit
-//   - a bare mirror clone at mirrorPath
-//
-// Returns the HEAD SHA of the initial commit.
+// setupMirrorWithUpstream creates a one-commit upstream repo and a bare mirror clone of it, returning the HEAD SHA.
 func setupMirrorWithUpstream(t *testing.T, upstreamPath, mirrorPath string) string {
 	t.Helper()
 	assert.NoError(t, os.MkdirAll(upstreamPath, 0o755))
@@ -461,7 +427,6 @@ func setupMirrorWithUpstream(t *testing.T, upstreamPath, mirrorPath string) stri
 	return strings.TrimSpace(string(out))
 }
 
-// pushCommitToUpstream adds a new commit to upstreamPath and returns the new HEAD SHA.
 func pushCommitToUpstream(t *testing.T, upstreamPath string) string {
 	t.Helper()
 	assert.NoError(t, os.WriteFile(filepath.Join(upstreamPath, "file2.txt"), []byte("delta"), 0o600))
@@ -478,10 +443,9 @@ func pushCommitToUpstream(t *testing.T, upstreamPath string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// pushPullRefToUpstream creates a commit reachable only via refs/pull/1/head,
-// leaving refs/heads/* untouched. Returns the new commit SHA. This models the
-// GitHub Actions PR-CI case where actions/checkout fetches the merge/head ref
-// by exact SHA while branch tips are unchanged.
+// pushPullRefToUpstream creates a commit reachable only via refs/pull/1/head and returns its SHA.
+//
+// It models PR CI, where actions/checkout fetches the PR ref by exact SHA while branch tips are unchanged.
 func pushPullRefToUpstream(t *testing.T, upstreamPath string) string {
 	t.Helper()
 	assert.NoError(t, os.WriteFile(filepath.Join(upstreamPath, "pr.txt"), []byte("pull-ref"), 0o600))
@@ -509,11 +473,10 @@ func pushPullRefToUpstream(t *testing.T, upstreamPath string) string {
 	return sha
 }
 
-// stallUpstream makes every subsequent fetch from the mirror block inside
-// upload-pack until the returned release func is called, so a test can act while
-// a fetch is genuinely in flight. Returns the path of the marker file the
-// stalled fetch creates on entry.
-func stallUpstream(t *testing.T, mirrorPath string) (started string, release func()) {
+// stallUpstream blocks mirror fetches in upload-pack until release, so a test can act while a fetch is in flight.
+//
+// started is the marker file the stalled fetch creates on entry.
+func stallUpstream(t *testing.T, mirrorPath string) (started string, release func()) { //nolint:privatedoc // explains the started marker
 	t.Helper()
 	dir := t.TempDir()
 	started = filepath.Join(dir, "started")
@@ -531,7 +494,6 @@ func stallUpstream(t *testing.T, mirrorPath string) (started string, release fun
 	}
 }
 
-// waitForFile blocks until path exists, failing the test if it never appears.
 func waitForFile(t *testing.T, path string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -546,13 +508,9 @@ func waitForFile(t *testing.T, path string) {
 	}
 }
 
-// newTestStrategyForMirror creates a Strategy whose mirror root is mirrorRoot
-// and returns the underlying manager.
 func newTestStrategyForMirror(ctx context.Context, t *testing.T, mirrorRoot string, cfg git.Config) (*git.Strategy, *gitclone.Manager) {
 	t.Helper()
-	// These tests exercise incremental pull-through against an unreachable fake
-	// upstream (e2eUpstreamHost); per-repo authorization would otherwise probe
-	// that same unreachable host and deny every request as auth-required.
+	// Authorization would probe the unreachable fake upstream and deny every request as auth-required.
 	cfg.DisableUpstreamAuthz = true
 	mux := newTestMux()
 	cm := gitclone.NewManagerProvider(ctx, gitclone.Config{
@@ -570,8 +528,6 @@ func newTestStrategyForMirror(ctx context.Context, t *testing.T, mirrorRoot stri
 	return s, manager
 }
 
-// newTestStrategyForMirrorWithRefCheck is like newTestStrategyForMirror but
-// lets the caller set RefCheckInterval. Used by the cooldown test.
 func newTestStrategyForMirrorWithRefCheck(ctx context.Context, t *testing.T, mirrorRoot string, cfg git.Config, refCheckInterval time.Duration) (*git.Strategy, *gitclone.Manager) {
 	t.Helper()
 	// See newTestStrategyForMirror: avoids authorizing against the unreachable fake upstream.
@@ -632,10 +588,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 
-	// The fake upstream URL must be one the Manager's RepoPathFromURL can parse
-	// as a host+path, which means it must be an http/https URL. We create the
-	// mirror at the expected path, then reconfigure its remote to point at the
-	// local filesystem upstream so git fetch works without network access.
+	// RepoPathFromURL needs an http(s) URL; the mirror's remote then points at a local upstream to avoid the network.
 	const fakeUpstreamURL = "https://example.com/org/repo"
 	// Manager resolves this to <mirrorRoot>/example.com/org/repo.
 	relMirrorPath := filepath.Join("example.com", "org", "repo")
@@ -670,13 +623,10 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		mirrorPath := filepath.Join(mirrorRoot, relMirrorPath)
 		assert.NoError(t, os.MkdirAll(mirrorPath, 0o755))
 
-		// Set up the initial mirror with the local upstream as origin so the
-		// strategy's startup fetch (in warmExistingRepos) uses the local path and
-		// does not fail.
+		// The local upstream as origin keeps warmExistingRepos' startup fetch from failing.
 		setupMirrorWithUpstream(t, upstreamPath, mirrorPath)
 
-		// Create the strategy and wait for warm-up. The startup fetch will
-		// pull the initial state (one commit).
+		// The startup fetch pulls the initial one-commit state.
 		s, manager := newTestStrategyForMirror(ctx, t, mirrorRoot, git.Config{
 			IncrementalPullthrough:  true,
 			IncrementalFetchTimeout: 30 * time.Second,
@@ -702,9 +652,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		mirrorPath := filepath.Join(mirrorRoot, relMirrorPath)
 		assert.NoError(t, os.MkdirAll(mirrorPath, 0o755))
 
-		// Set up the mirror with a valid upstream, then point its origin at a
-		// non-existent path so the incremental fetch fails. The want is absent from
-		// the mirror, so the fetch path runs and fails → fallback_fetch_failed.
+		// A nonexistent origin makes the fetch for the absent want fail → fallback_fetch_failed.
 		setupMirrorWithUpstream(t, upstreamPath, mirrorPath)
 		out, err := exec.Command("git", "-C", mirrorPath, "remote", "set-url", "origin", "/nonexistent/path").CombinedOutput()
 		assert.NoError(t, err, string(out))
@@ -742,8 +690,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		}, cooldown)
 		waitForReady(t, s)
 
-		// Let the warm-up fetch's success cooldown expire so the first call
-		// actually attempts a fetch (and fails against the broken origin).
+		// Let the warm-up fetch's cooldown expire so the first call actually attempts (and fails) a fetch.
 		time.Sleep(cooldown + 50*time.Millisecond)
 
 		repo, err := manager.GetOrCreate(ctx, fakeUpstreamURL)
@@ -780,10 +727,9 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		repo, err := manager.GetOrCreate(ctx, fakeUpstreamURL)
 		assert.NoError(t, err)
 
-		// An absent want within the cooldown must return fallback_missing without
-		// issuing a git fetch, so LastFetch must be unchanged across the call. The
-		// SHA is valid hex but absent from both mirror and upstream, so even a fetch
-		// that did run could not bring it in.
+		// Within the cooldown an absent want must return fallback_missing without fetching, leaving LastFetch unchanged.
+		//
+		// The SHA is absent upstream too, so even a fetch that did run could not bring it in.
 		const absentSHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 		before := repo.LastFetch()
 		outcome, err := git.EnsureWantsAvailable(ctx, s, repo, []string{absentSHA})
@@ -801,8 +747,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 
 		setupMirrorWithUpstream(t, upstreamPath, mirrorPath)
 
-		// Long RefCheckInterval keeps NeedsFetch false once the fetch below
-		// stamps lastFetchAttempt. Tests the in-flight case, not the recent one.
+		// Long RefCheckInterval keeps NeedsFetch false after the fetch below, isolating the in-flight case.
 		s, manager := newTestStrategyForMirrorWithRefCheck(ctx, t, mirrorRoot, git.Config{
 			IncrementalPullthrough:  true,
 			IncrementalFetchTimeout: 30 * time.Second,
@@ -812,8 +757,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		repo, err := manager.GetOrCreate(ctx, fakeUpstreamURL)
 		assert.NoError(t, err)
 
-		// Advance upstream so newSHA is missing. Stall upload-pack so the fetch
-		// below stays running until released.
+		// Advance upstream so newSHA is missing, and stall the fetch below until released.
 		newSHA := pushCommitToUpstream(t, upstreamPath)
 		startedMarker, releaseFetch := stallUpstream(t, mirrorPath)
 
@@ -823,8 +767,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		}()
 		waitForFile(t, startedMarker)
 
-		// Fetch is in flight and lastFetchAttempt is fresh: the case the old
-		// guard short-circuited on without checking FetchInFlight.
+		// In flight with a fresh lastFetchAttempt: the old guard short-circuited here without checking FetchInFlight.
 		assert.False(t, repo.NeedsFetch(time.Hour), "cooldown must be active")
 		assert.True(t, repo.FetchInFlight(), "fetch must be in flight")
 
@@ -839,8 +782,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 			done <- result{outcome, err}
 		}()
 
-		// Let the request reach the coalescing wait before releasing. Otherwise a
-		// broken guard could return fallback_missing before this fires.
+		// Let the request reach the coalescing wait first, or a broken guard could fall back before release.
 		time.Sleep(50 * time.Millisecond)
 		releaseFetch()
 		assert.NoError(t, <-fetchDone, "background fetch must succeed")
@@ -869,9 +811,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		})
 		waitForReady(t, s)
 
-		// Advance upstream under refs/pull/1/head only, leaving heads unchanged,
-		// so a heads-only staleness check would report "fresh". The cooldown path
-		// (not that check) must still fetch the PR commit.
+		// Only refs/pull/1/head advances, so a heads-only staleness check says "fresh"; the PR commit must still be fetched.
 		pullSHA := pushPullRefToUpstream(t, upstreamPath)
 
 		repo, err := manager.GetOrCreate(ctx, fakeUpstreamURL)
@@ -904,10 +844,9 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		repo, err := manager.GetOrCreate(ctx, fakeUpstreamURL)
 		assert.NoError(t, err)
 
-		// Hold the fetch semaphore with a non-fetch holder so the first
-		// doFetchReporting coalesces (fetched=false). Releasing it lets the
-		// coalescing call return, and the verified-fetch second attempt then
-		// acquires the semaphore and runs a real git fetch.
+		// A non-fetch holder of the semaphore makes the first doFetchReporting coalesce (fetched=false).
+		//
+		// Once released, the verified-fetch second attempt acquires it and runs a real git fetch.
 		release := make(chan struct{})
 		holderDone := make(chan error, 1)
 		go func() {
@@ -1177,8 +1116,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		}()
 		<-acquired
 
-		// Queued on the semaphore ahead of the coalescing callers, so its failing
-		// fetch stamps the cooldown while they are all still waiting.
+		// Queued ahead of the coalescing callers, so its failing fetch stamps the cooldown while they still wait.
 		peerDone := make(chan error, 1)
 		go func() { peerDone <- repo.FetchVerified(ctx) }()
 		time.Sleep(50 * time.Millisecond)
@@ -1254,8 +1192,7 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		close(release)
 		assert.NoError(t, <-holderDone)
 
-		// The coalescing attempt found no fetch to join, so the verified retry is
-		// the one now stalled upstream. Disconnect the client mid-fetch.
+		// With no fetch to join, the verified retry is the one stalled upstream; disconnect the client mid-fetch.
 		waitForFile(t, startedMarker)
 		cancel()
 		releaseFetch()
@@ -1304,9 +1241,9 @@ func TestEnsureWantsAvailable(t *testing.T) {
 		assert.Equal(t, "fallback_fetch_failed", outcome)
 		assert.Error(t, err)
 
-		// The wait for the semaphore timed out, so this request never issued a
-		// fetch of its own; counting it as a failed fetch would blame upstream for
-		// contention and inflate the fetch error rate.
+		// The semaphore wait timed out, so no fetch was issued.
+		//
+		// Counting it as a failed fetch would blame upstream for contention and inflate the fetch error rate.
 		errored := counterPoints(collectMetrics(ctx, t, reader), operationsMetric, attribute.NewSet(
 			attribute.String("operation", "fetch"),
 			attribute.String("status", "error"),
@@ -1324,8 +1261,7 @@ func TestIncrementalUploadPackServedLocally(t *testing.T) {
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
 	tmpDir := t.TempDir()
 
-	// Mirror at <mirrorRoot>/127.0.0.1/org/repo matches the upstream URL
-	// https://127.0.0.1/org/repo. See e2eUpstreamHost for why the host matters.
+	// The mirror path must match https://127.0.0.1/org/repo; see e2eUpstreamHost for why the host matters.
 	const host = "127.0.0.1"
 	const repoPath = "org/localrepo"
 	mirrorRoot := filepath.Join(tmpDir, "mirrors")
@@ -1397,8 +1333,7 @@ func TestIncrementalUploadPackServedLocallyV0NULCaps(t *testing.T) {
 		hits:        hits,
 	})
 
-	// Real v0 first-want carries capabilities after a NUL. Before the parser
-	// fix this body was treated as a malformed want and incremental was skipped.
+	// A real v0 first-want carries capabilities after a NUL, which the parser once rejected as malformed.
 	body := buildV0UploadPackBodyWithNULCaps(headSHA)
 	resp, err := postUploadPack(ctx, cachewSrv.URL, repoPath, body)
 	assert.NoError(t, err)
@@ -1465,9 +1400,7 @@ func TestIncrementalUploadPackFetchesMissingDelta(t *testing.T) {
 	assert.True(t, strings.Contains(string(respBody), "NAK"), "response body should contain NAK")
 	assert.True(t, strings.Contains(string(respBody), "PACK"), "response body should contain PACK magic bytes")
 
-	// The proxy transport (hits) is only used by forwardToUpstream. The incremental
-	// delta fetch goes through the mirror's origin remote (local filesystem),
-	// so hits must remain zero.
+	// Only forwardToUpstream uses the proxy transport; the delta fetch uses the mirror's local origin, so hits stay zero.
 	assert.Equal(t, int32(0), hits.Load(), "fake upstream proxy should not be contacted; delta fetch uses mirror's origin remote")
 
 	// Confirm the mirror now contains the new commit, proving the delta fetch ran.
@@ -1551,10 +1484,9 @@ func TestIncrementalUploadPackFallsBackOnFetchFailed(t *testing.T) {
 	})
 	waitForReady(t, s)
 
-	// Point the mirror's origin at an unreachable path so the incremental fetch
-	// fails. checkRefsStale uses the upstream URL (https://127.0.0.1/...) and
-	// fails fast on connection-refused; RefCheckInterval is 1ns in the E2E
-	// setup so the cooldown has expired and the fetch path runs.
+	// An unreachable origin makes the incremental fetch fail.
+	//
+	// checkRefsStale fails fast on connection-refused, and the 1ns RefCheckInterval means the fetch path runs.
 	// #nosec G204 - mirrorPath is a t.TempDir() path and the remote URL is a literal
 	out, err := exec.Command("git", "-C", mirrorPath, "remote", "set-url", "origin", "/nonexistent/path").CombinedOutput()
 	assert.NoError(t, err, string(out))
@@ -1565,8 +1497,7 @@ func TestIncrementalUploadPackFallsBackOnFetchFailed(t *testing.T) {
 		hits:        hits,
 	})
 
-	// A want the mirror does not have; the incremental fetch will fail to reach the
-	// (now broken) origin, so the request must fall back to upstream.
+	// The mirror lacks this want and its origin is broken, so the request must fall back to upstream.
 	const absentSHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 	body := buildCompleteUploadPackBody(absentSHA)
 	resp, err := postUploadPack(ctx, cachewSrv.URL, repoPath, body)
@@ -1661,10 +1592,7 @@ func TestIncrementalUploadPackConcurrentRequestsCoalesce(t *testing.T) {
 	catFileAfter := exec.Command("git", "-C", mirrorPath, "cat-file", "-e", newSHA)
 	assert.NoError(t, catFileAfter.Run(), "mirror should contain newSHA after concurrent incremental fetch")
 
-	// Exactly numClients incremental serve events were recorded, as a mix of
-	// "fetched" (the client that ran the fetch) and "local_hit" (clients that
-	// found the want already present from a concurrent client's fetch).
-	// No fallback_* outcomes should appear.
+	// Expect numClients serves, mixing "fetched" (the fetcher) and "local_hit" (clients served by its fetch), no fallback_*.
 	rm := collectMetrics(ctx, t, reader)
 	fetchedAttrs := attribute.NewSet(
 		attribute.String("outcome", "fetched"),
@@ -1720,8 +1648,7 @@ func TestIncrementalUploadPackServedLocallyGzipBody(t *testing.T) {
 		hits:        hits,
 	})
 
-	// gzip-encode the upload-pack body; incrementalParse must transparently
-	// decompress it to extract the wants.
+	// incrementalParse must transparently decompress a gzip body to extract the wants.
 	body := gzipBody(buildCompleteUploadPackBody(headSHA))
 	url := fmt.Sprintf("%s/git/%s/%s/git-upload-pack", cachewSrv.URL, e2eUpstreamHost, repoPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -1774,8 +1701,7 @@ func TestIncrementalUploadPackServedLocallyV2FetchBody(t *testing.T) {
 		hits:        hits,
 	})
 
-	// Build a protocol v2 command=fetch body with a want line. incrementalParse
-	// must parse it and engage the incremental path.
+	// incrementalParse must parse a v2 command=fetch want and engage the incremental path.
 	v2Body := buildBody(
 		pkt("command=fetch\n"),
 		delimPkt,
@@ -1880,9 +1806,7 @@ func TestIncrementalWantRefForwardedToUpstream(t *testing.T) {
 		hits:        hits,
 	})
 
-	// A v2 want-ref body asks the mirror to resolve refs/heads/main by name.
-	// The mirror holds that ref, so this would be a local hit if cachew tried;
-	// it must be forwarded instead.
+	// The mirror holds refs/heads/main so this would be a local hit, but want-ref must be forwarded instead.
 	wantRefBody := []byte(pkt("command=fetch\n") + delimPkt + pkt("want-ref refs/heads/main\n") + flushPkt)
 	resp, err := postUploadPack(ctx, cachewSrv.URL, repoPath, wantRefBody)
 	assert.NoError(t, err)
@@ -1937,8 +1861,7 @@ func TestIncrementalWantRefUnknownRefServedFromUpstream(t *testing.T) {
 	mirrorPath := filepath.Join(mirrorRoot, hostPort, "org", "tag-repo")
 	assert.NoError(t, os.MkdirAll(filepath.Dir(mirrorPath), 0o755))
 	run("git", "clone", "--mirror", upstreamURL, mirrorPath)
-	// The mirror deliberately keeps ref-in-want unadvertised (git's default);
-	// upstream, configured above, is the only side that must accept want-ref.
+	// The mirror keeps ref-in-want unadvertised (git's default); only upstream, configured above, must accept want-ref.
 
 	var hits atomic.Int32
 	s, cachewSrv := setupE2EStrategy(ctx, t, mirrorRoot, git.Config{
@@ -2031,8 +1954,7 @@ func TestIncrementalDisabledFallsBackViaNotOurRef(t *testing.T) {
 		"incremental disabled: no serve outcomes should be recorded")
 }
 
-// countingTLSTransport counts upstream round trips made through the strategy's
-// reverse proxy.
+// countingTLSTransport counts upstream round trips made through the strategy's reverse proxy.
 type countingTLSTransport struct {
 	inner http.RoundTripper
 	hits  *atomic.Int32
@@ -2043,12 +1965,10 @@ func (rt *countingTLSTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return rt.inner.RoundTrip(req)
 }
 
-// serveGitOverTLS exposes root via git http-backend on a TLS httptest server,
-// so hermetic tests can exercise paths that require ls-remote/fetch to succeed
-// over HTTPS (the strategy hardcodes the https scheme for upstream URLs).
-// Callers must set GIT_SSL_NO_VERIFY=1 (via t.Setenv) for git CLI operations
-// against the server, and use hermeticTLSConfig(srv) for proxied requests.
-func serveGitOverTLS(t *testing.T, root string) *httptest.Server {
+// serveGitOverTLS serves root via git http-backend over TLS, since the strategy hardcodes https upstreams.
+//
+// Callers must set GIT_SSL_NO_VERIFY=1 for git CLI operations and use hermeticTLSConfig(srv) for proxied requests.
+func serveGitOverTLS(t *testing.T, root string) *httptest.Server { //nolint:privatedoc // documents caller TLS requirements
 	t.Helper()
 	gitPath, err := exec.LookPath("git")
 	assert.NoError(t, err)
@@ -2066,10 +1986,8 @@ func serveGitOverTLS(t *testing.T, root string) *httptest.Server {
 	return srv
 }
 
-// hermeticTLSConfig trusts srv's own leaf certificate instead of skipping
-// verification, so proxied requests to a serveGitOverTLS server perform real
-// certificate validation.
-func hermeticTLSConfig(srv *httptest.Server) *tls.Config {
+// hermeticTLSConfig trusts srv's leaf certificate rather than skipping verification, so validation stays real.
+func hermeticTLSConfig(srv *httptest.Server) *tls.Config { //nolint:privatedoc // explains why verification is not skipped
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
 	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
@@ -2079,8 +1997,7 @@ func TestIncrementalStaleInfoRefsForwardedThenBackgroundFetch(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found in PATH")
 	}
-	// The hermetic upstream uses a self-signed certificate; git CLI operations
-	// (clone, ls-remote, background fetch) inherit this from the test process.
+	// The hermetic upstream's certificate is self-signed; git CLI operations inherit this from the test process.
 	t.Setenv("GIT_SSL_NO_VERIFY", "1")
 
 	_, ctx, _ := logging.Configure(context.Background(), logging.Config{})
@@ -2134,8 +2051,7 @@ func TestIncrementalStaleInfoRefsForwardedThenBackgroundFetch(t *testing.T) {
 		hits:  &hits,
 	})
 
-	// A dedicated client keeps the test's own requests to cachew out of the
-	// counting transport the strategy uses for its upstream requests.
+	// A dedicated client keeps the test's requests out of the strategy's counting upstream transport.
 	client := &http.Client{Transport: http.DefaultTransport}
 
 	// Advance upstream after warm-up so the mirror is stale.
@@ -2145,8 +2061,7 @@ func TestIncrementalStaleInfoRefsForwardedThenBackgroundFetch(t *testing.T) {
 	run("git", "-C", workPath, "push", upstreamPath, "HEAD:main")
 	newSHA := revParse(workPath)
 
-	// Stale info/refs: forwarded to upstream so the client sees fresh refs,
-	// and a background fetch is scheduled to catch the mirror up.
+	// Stale info/refs is forwarded so the client sees fresh refs, and a background fetch catches the mirror up.
 	infoRefsURL := fmt.Sprintf("%s/git/%s/org/stale-repo/info/refs?service=git-upload-pack", cachewSrv.URL, hostPort)
 	infoReq, err := http.NewRequestWithContext(ctx, http.MethodGet, infoRefsURL, nil)
 	assert.NoError(t, err)
@@ -2169,8 +2084,7 @@ func TestIncrementalStaleInfoRefsForwardedThenBackgroundFetch(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// An upload-pack POST for objects the mirror has is served locally, with no
-	// upstream round trip.
+	// An upload-pack POST for objects the mirror has is served locally, with no upstream round trip.
 	before := hits.Load()
 	body := buildCompleteUploadPackBody(headSHA)
 	postURL := fmt.Sprintf("%s/git/%s/org/stale-repo/git-upload-pack", cachewSrv.URL, hostPort)
@@ -2256,8 +2170,7 @@ func TestUploadPackOversizedBodyAcceptedWhenIncrementalDisabled(t *testing.T) {
 	resp, err := client.Do(req)
 	assert.NoError(t, err)
 	defer resp.Body.Close()
-	// The body is garbage, so the local backend's verdict is git's business; the
-	// contract under test is only that cachew itself does not reject the size.
+	// The body is garbage; the only contract under test is that cachew itself does not reject the size.
 	assert.NotEqual(t, http.StatusRequestEntityTooLarge, resp.StatusCode,
 		"the body cap must be gated on IncrementalPullthrough")
 }
@@ -2293,9 +2206,7 @@ func TestWantRefForwardedIncrementalDisabled(t *testing.T) {
 		hits:        hits,
 	})
 
-	// The mirror holds refs/heads/main, but it does not advertise ref-in-want and
-	// resolving the ref name locally could serve a stale tip, so the request must
-	// be forwarded even with incremental disabled.
+	// The mirror lacks ref-in-want and could serve a stale tip, so want-ref is forwarded even with incremental disabled.
 	wantRefBody := []byte(pkt("command=fetch\n") + delimPkt + pkt("want-ref refs/heads/main\n") + flushPkt)
 	resp, err := postUploadPack(ctx, cachewSrv.URL, repoPath, wantRefBody)
 	assert.NoError(t, err)
@@ -2324,8 +2235,7 @@ func TestSubmitFetchForceBypassesFetchCooldown(t *testing.T) {
 
 	setupMirrorWithUpstream(t, upstreamPath, mirrorPath)
 
-	// A long cooldown leaves the warm-up fetch's timestamp inside the window,
-	// which is the state a just-failed incremental fetch also leaves behind.
+	// A long cooldown keeps the warm-up fetch inside the window, as a just-failed incremental fetch would.
 	const cooldown = time.Hour
 	s, manager := newTestStrategyForMirrorWithRefCheck(ctx, t, mirrorRoot, git.Config{
 		IncrementalPullthrough:  true,
@@ -2336,8 +2246,7 @@ func TestSubmitFetchForceBypassesFetchCooldown(t *testing.T) {
 	repo, err := manager.GetOrCreate(ctx, upstreamURL)
 	assert.NoError(t, err)
 
-	// Advance upstream after warm-up so convergence can only come from a fetch
-	// that runs now.
+	// Advance upstream after warm-up so convergence can only come from a fetch that runs now.
 	newSHA := pushCommitToUpstream(t, upstreamPath)
 	assert.False(t, repo.NeedsFetch(cooldown), "warm-up fetch must leave the cooldown active")
 
@@ -2381,13 +2290,12 @@ func TestSubmitFetchForceFetchesPastSemaphoreHolder(t *testing.T) {
 	repo, err := manager.GetOrCreate(ctx, upstreamURL)
 	assert.NoError(t, err)
 
-	// Advance upstream after warm-up so convergence can only come from the
-	// recovery fetch.
+	// Advance upstream after warm-up so convergence can only come from the recovery fetch.
 	newSHA := pushCommitToUpstream(t, upstreamPath)
 
-	// A non-fetch holder, a snapshot tar say, occupies the fetch semaphore while
-	// the recovery job runs. A coalescing fetch would count the holder's work as
-	// its own and leave the mirror exactly as cold as before.
+	// A non-fetch holder (e.g. a snapshot tar) occupies the semaphore during recovery.
+	//
+	// A coalescing fetch would count the holder's work as its own and leave the mirror as cold as before.
 	release := make(chan struct{})
 	acquired := make(chan struct{})
 	holderDone := make(chan error, 1)
@@ -2470,8 +2378,7 @@ func TestShallowCloneDefaultProtocolSucceeds(t *testing.T) {
 				hits:  &hits,
 			})
 
-			// No protocol.version override: the client negotiates v2, which is
-			// the only configuration that reproduces the regression.
+			// No protocol.version override: only the negotiated v2 reproduces the regression.
 			cloneURL := fmt.Sprintf("%s/git/%s/org/shallow-repo", cachewSrv.URL, hostPort)
 			dest := filepath.Join(tmpDir, "shallow")
 			out, err := exec.Command("git", "clone", "--depth", "1", cloneURL, dest).CombinedOutput()
@@ -2491,8 +2398,7 @@ func TestShallowCloneDefaultProtocolSucceeds(t *testing.T) {
 			}
 			assert.Equal(t, revParse(workPath), revParse(dest), "clone should land on the upstream tip")
 
-			// The mirror has every wanted object, so the clone must be served
-			// locally rather than proxied upstream.
+			// The mirror has every wanted object, so the clone must be served locally rather than proxied upstream.
 			assert.Equal(t, int32(0), hits.Load(), "shallow clone should be served from the mirror")
 		})
 	}

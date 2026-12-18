@@ -24,10 +24,10 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 )
 
-// RegisterAPIV1 registers the object API, authorizing reads of reserved
-// namespaces with authz. Passing the same Authorizer here as the strategies
-// that own those namespaces get is what keeps one repository's visibility
-// verdict from being probed and cached once per entry point.
+// RegisterAPIV1 registers the object API, authorizing reads of reserved namespaces with authz.
+//
+// Sharing authz with the owning strategies keeps a repository's visibility verdict from being
+// probed and cached once per entry point.
 func RegisterAPIV1(r *Registry, authz *repoauthz.Authorizer) {
 	Register(r, "apiv1", "The stable API of the cache server.",
 		func(ctx context.Context, config APIV1Config, cache cache.Cache, mux Mux) (*APIV1, error) {
@@ -52,13 +52,10 @@ type APIV1 struct {
 	strategies *Registry
 }
 
-// NewAPIV1 creates the object API. A nil authz gives it an Authorizer of its
-// own, which is only right for a standalone instance: cachewd shares one across
-// every strategy that authorizes the same repositories.
+// NewAPIV1 creates the object API.
 //
-// strategies is the registry the API is served from, and is consulted only to
-// tell a namespace some strategy owns from the general-purpose object storage
-// this API also provides. A nil registry means no strategy owns anything.
+// A nil authz gets a private Authorizer, only right standalone: cachewd shares one across strategies.
+// strategies only tells strategy-owned namespaces from general storage; nil means none are owned.
 func NewAPIV1(
 	ctx context.Context, config APIV1Config, cache cache.Cache, mux Mux, authz *repoauthz.Authorizer, strategies *Registry,
 ) (*APIV1, error) {
@@ -340,28 +337,20 @@ func (d *APIV1) getNamespaces(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// SetAuthzHTTPClient replaces the HTTP client used for the upstream
-// authorization probes that gate reads of the git namespace.
+// SetAuthzHTTPClient replaces the HTTP client used for upstream authorization probes.
 func (d *APIV1) SetAuthzHTTPClient(client *http.Client) {
 	d.authz.SetHTTPClient(client)
 	d.ociAuthz.SetHTTPClient(client)
 }
 
-// authorizeObject applies the access control the addressed namespace requires,
-// writing the denial response itself when access is refused.
+// authorizeObject applies the namespace's access control, writing any denial response itself.
 //
-// This API namespaces by a name the caller supplies, and cache namespacing
-// replaces rather than nests, so a caller naming a strategy's namespace here
-// addresses that strategy's objects directly, bypassing the strategy's own
-// handlers and whatever authorization they apply. For the git strategy those
-// objects are snapshots, mirror archives and bundles that cachew produced with
-// its own service credentials, keyed by an unsalted hash of the upstream URL —
-// computable offline by anyone who can guess a repository name.
-func (d *APIV1) authorizeObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
-	// Namespaces are compared case-insensitively because a case-insensitive
-	// filesystem collates "GIT" and "git" to one directory of objects while the
-	// namespace's metadata is keyed byte-exactly, so a differently cased spelling
-	// would otherwise reach a reserved namespace's files without its controls.
+// A caller naming a strategy's namespace reaches its objects directly, bypassing the strategy's
+// handlers; those objects were fetched with cachew's credentials under guessable keys.
+func (d *APIV1) authorizeObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool { //nolint:privatedoc // documents the authorization bypass this guards
+	// Compared case-insensitively: a case-insensitive filesystem collates "GIT" and "git".
+	//
+	// Otherwise a differently cased spelling reaches a reserved namespace's files without its controls.
 	switch {
 	case strings.EqualFold(string(namespace), gitobject.Namespace):
 		return d.authorizeGitObject(w, r, namespace, key)
@@ -377,35 +366,25 @@ func (d *APIV1) authorizeObject(w http.ResponseWriter, r *http.Request, namespac
 	}
 }
 
-// uncheckedStrategyNamespaces are the strategy-owned namespaces this API serves
-// without a check of its own, listed so that adding a strategy does not
-// silently add an unauthorized way to read what it caches.
+// uncheckedStrategyNamespaces are strategy-owned namespaces served without a check of this API's own.
 //
-// A namespace a strategy owns holds objects cachew fetched on its own behalf,
-// and reaching them through this API bypasses the strategy's handlers and
-// whatever those enforce; a namespace no strategy owns is this API's own
-// general-purpose object storage, which is what "cachew save" writes and stays
-// open. The entries here are the ones that are unchecked today, not an
-// assertion that none of them ever needs a check.
+// Listed so adding a strategy does not silently open its cache; namespaces no strategy owns are
+// general storage ("cachew save") and stay open. Unchecked today, not guaranteed never to need one.
 //
 //nolint:gochecknoglobals // the list is the API's own configuration, not state
 var uncheckedStrategyNamespaces = []string{"apiv1", "artifactory", "github-releases", "hermit", "host", "proxy"}
 
-// authorizeStrategyObject refuses access to a namespace owned by a strategy
-// this API has no authorization rule for, and allows everything else.
+// authorizeStrategyObject refuses strategy-owned namespaces with no authorization rule.
 //
-// The fallthrough denies rather than allows so that a strategy registered later
-// is refused here until someone decides what authorizing its objects means. It
-// reports absence rather than refusal, matching the other denials: a client that
-// may not read an object is not told it exists.
-func (d *APIV1) authorizeStrategyObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
+// Denying by default refuses a newly registered strategy until its authorization is decided.
+// It reports absence, like the other denials, so the client is not told the object exists.
+func (d *APIV1) authorizeStrategyObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool { //nolint:privatedoc // documents the deny-by-default policy
 	if slices.ContainsFunc(uncheckedStrategyNamespaces, func(ns string) bool {
 		return strings.EqualFold(string(namespace), ns)
 	}) {
 		return true
 	}
-	// Registered strategy names are lower case; the namespace is folded to match
-	// for the same reason the switch above compares case-insensitively.
+	// Registered strategy names are lower case; folded for the same reason authorizeObject compares case-insensitively.
 	if d.strategies == nil || !d.strategies.Exists(strings.ToLower(string(namespace))) {
 		return true
 	}
@@ -417,46 +396,28 @@ func (d *APIV1) authorizeStrategyObject(w http.ResponseWriter, r *http.Request, 
 
 func (d *APIV1) authorizeGitObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		// Nothing outside the git strategy legitimately writes these objects,
-		// and a caller that could would control what every consumer of that
-		// repository restores from — a broader compromise than reading one
-		// repository. Reads are authorized rather than refused because fetching
-		// objects over this API is what the tiered cache is designed to do.
-		// Git objects are therefore strategy-local by design: a remote cachew
-		// tier that had to be populated over this API would need an
-		// authenticated write path of its own, not this one relaxed.
+		// Only the git strategy writes these; a writer would control what every consumer restores.
+		//
+		// Git objects are strategy-local by design: a remote tier populated over this API would
+		// need its own authenticated write path, not this one relaxed.
 		d.logger.WarnContext(r.Context(), "Refusing mutation of reserved git namespace",
 			"method", r.Method, "namespace", namespace, "key", key)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false
 	}
-	// Escape hatch for deployments that knowingly serve only public
-	// repositories, mirroring what disable-upstream-authz does for the git
-	// strategy's own routes. The two are separate options because they protect
-	// separate entry points: a deployment may reasonably open one and not the
-	// other, and neither should silently turn the other off.
+	// Escape hatch for public-only deployments, like disable-upstream-authz for the /git/ routes.
+	//
+	// Kept separate because they protect separate entry points; neither should silently turn off the other.
 	if d.config.DisableGitObjectAuthz {
 		return true
 	}
 	return d.authorizeGitRead(w, r, namespace, key)
 }
 
-// authorizeModuleObject gates a read of a gomod-namespaced object the same way
-// the module proxy gates its own routes: objects recorded as resolving to a
-// private repository are served only to a client whose own credentials upstream
-// accepts for that repository.
+// authorizeModuleObject serves private-module objects only to clients upstream accepts, as /gomod/ does.
 //
-// Module files cached from a private repository are cloned with cachew's own
-// service credentials and keyed by an unsalted hash of the module proxy path, so
-// without this any client that can guess a private module path and version can
-// read its full source here regardless of what the /gomod/ routes enforce.
-//
-// Mutations are not refused as they are for the git namespace: unlike git
-// objects, module files are written through this API by design, by the remote
-// tier of a tiered cache. A client that writes here can therefore serve content
-// of its own choosing back to itself, but cannot make cachew disclose a private
-// module it could not already read — the metadata cannot be rewritten without
-// also replacing the content it describes.
+// Keys are guessable hashes of module paths. Writes stay open for the remote tier: rewriting the
+// metadata also replaces the content it describes, so a writer cannot unlock private source.
 func (d *APIV1) authorizeModuleObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return true
@@ -473,9 +434,7 @@ func (d *APIV1) authorizeModuleObject(w http.ResponseWriter, r *http.Request, na
 	}
 	modulePath, private, ok := gomodobject.Module(key, headers)
 	if !ok {
-		// Fails closed like the git namespace does: an object with no verifiable
-		// module has nothing to authorize against, and objects predating this
-		// metadata may well be private module source.
+		// Fails closed: objects predating this metadata may be private module source.
 		d.logger.WarnContext(ctx, "Refusing read of module object with no verifiable module metadata", "key", key)
 		http.Error(w, "Cache object not found", http.StatusNotFound)
 		return false
@@ -498,12 +457,10 @@ func (d *APIV1) authorizeModuleObject(w http.ResponseWriter, r *http.Request, na
 	return true
 }
 
-// authorizeOCIObject gates a read of an oci-namespaced object on the client's access to the repository it was pulled
-// from, as the registry routes do.
+// authorizeOCIObject gates an OCI object read on access to its source repository, as the registry routes do.
 //
-// Writes stay open because the remote tier of a tiered cache populates objects through this API. A metadata-only
-// update may not set the repository: that would relabel a private object as some public repository's without
-// replacing its content.
+// Writes stay open for the remote tier, but a metadata-only update may not set the repository: that
+// would relabel a private object as a public repository's without replacing its content.
 func (d *APIV1) authorizeOCIObject(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -547,18 +504,12 @@ func (d *APIV1) authorizeOCIObject(w http.ResponseWriter, r *http.Request, names
 	return true
 }
 
-// authorizeGitRead gates a read of a git-namespaced object on the same
-// per-request client authorization the git strategy applies to its own routes:
-// public repositories are served without a check, and anything upstream refuses
-// to serve anonymously is served only to a client whose own credentials
-// upstream accepts for that repository.
+// authorizeGitRead gates a git object read on the same client authorization the /git/ routes apply.
 //
-// Objects whose repository cannot be established are reported as absent rather
-// than served, because there is nothing to authorize them against.
+// Objects whose repository cannot be established are reported absent: nothing to authorize against.
 func (d *APIV1) authorizeGitRead(w http.ResponseWriter, r *http.Request, namespace cache.Namespace, key cache.Key) bool {
 	ctx := r.Context()
-	// The namespace is the one the request named rather than the canonical
-	// spelling, so the object authorized is always the object the read serves.
+	// Use the request's namespace, not the canonical spelling, so the authorized object is the one served.
 	headers, err := d.cache.Namespace(namespace).Stat(ctx, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -588,25 +539,11 @@ func (d *APIV1) authorizeGitRead(w http.ResponseWriter, r *http.Request, namespa
 	return true
 }
 
-// respondObjectDenial refuses a read of an object the client may not have,
-// reporting a refusal about the client as absence.
+// respondObjectDenial reports a refusal about the client as absence (404).
 //
-// Objects here are addressed by an unsalted hash of an upstream URL or module
-// path, so any client can compute the key of a repository it merely guessed at.
-// Answering "you may not read this" for a key that resolves, while a key that
-// does not resolve gets "not found", tells that client its guess was right and
-// that this deployment mirrors the private repository — the difference between
-// "no access" and "does not exist" that upstream hosts hide deliberately and
-// that repoauthz.ProbeResult folds away for the same reason. Unlike the git
-// strategy's own routes, nothing here needs a challenge to retry: the clients
-// of this API attach their credentials up front, and a 404 makes an
-// unauthorized tier fall through to fetching from upstream itself rather than
-// failing the request outright.
-//
-// Outcomes that are not a decision about the client keep their own status. They
-// are an operational signal an operator needs to see, and reaching one already
-// requires upstream to be unreachable.
-func (d *APIV1) respondObjectDenial(w http.ResponseWriter, outcome repoauthz.Outcome) {
+// Keys are guessable, so a distinct refusal would confirm a private repo is mirrored; a 404 also lets
+// a tier fall through to upstream. Non-client outcomes keep their status as an operator signal.
+func (d *APIV1) respondObjectDenial(w http.ResponseWriter, outcome repoauthz.Outcome) { //nolint:privatedoc // documents why denials read as absence
 	switch outcome {
 	case repoauthz.OutcomeNoCredentials, repoauthz.OutcomeRejected:
 		http.Error(w, "Cache object not found", http.StatusNotFound)

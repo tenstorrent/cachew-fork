@@ -441,8 +441,7 @@ func testNamespaceIsolation(t *testing.T, c cache.Cache) {
 	defer c.Close()
 	ctx := t.Context()
 
-	// Namespace names here are arbitrary labels, so they must not name a
-	// strategy whose namespace that strategy's own authorization gates.
+	// Arbitrary labels: they must not name a strategy whose namespace its own authorization gates.
 	nsgitCache := c.Namespace("nsgit")
 	nsgomodCache := c.Namespace("nsgomod")
 

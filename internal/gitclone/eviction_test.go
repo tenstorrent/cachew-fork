@@ -14,10 +14,8 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/logging"
 )
 
-// newMirrorManager returns a Manager over an empty mirror root, plus a helper
-// that materialises a repository the way DiscoverExisting recognises one: a
-// directory containing a HEAD file.
-func newMirrorManager(t *testing.T) (context.Context, *Manager, func(upstreamURL string) *Repository) {
+// The helper materialises a repository as DiscoverExisting recognises one: a directory with a HEAD file.
+func newMirrorManager(t *testing.T) (context.Context, *Manager, func(upstreamURL string) *Repository) { //nolint:privatedoc // explains why the helper runs git init
 	t.Helper()
 	_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
 	manager, err := NewManager(ctx, Config{MirrorRoot: t.TempDir(), MirrorTTL: time.Hour}, nil)
@@ -56,8 +54,7 @@ func TestEvictRemovesIdleMirror(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "mirror directory should be gone")
 	assert.Zero(t, manager.Get("https://github.com/org/idle"), "evicted repo should be forgotten")
 
-	// No staging directory may survive. DiscoverExisting would clean one up on
-	// the next boot, but leaking a full mirror copy until then defeats the point.
+	// No staging directory may survive: leaking a full mirror copy until the next boot defeats the point.
 	entries, err := os.ReadDir(manager.config.MirrorRoot)
 	assert.NoError(t, err)
 	for _, entry := range entries {
@@ -81,8 +78,7 @@ func TestEvictDeclinesWhileServing(t *testing.T) {
 	_, statErr := os.Stat(repo.Path())
 	assert.NoError(t, statErr, "mirror should still exist")
 
-	// Once the request finishes the mirror becomes evictable again, and the
-	// admission gate must have been reopened by the declined attempt.
+	// The declined attempt must have reopened the admission gate, so eviction now succeeds.
 	repo.EndServe()
 	evicted, err = manager.Evict(ctx, repo, time.Hour)
 	assert.NoError(t, err)
@@ -94,11 +90,10 @@ func TestEvictForQuotaReportsReclaimAlongsideError(t *testing.T) {
 	repo := create("https://github.com/org/reclaimed")
 	assert.NoError(t, manager.MarkServed(repo))
 
-	// Break the post-eviction bookkeeping flush by putting a directory where the
-	// record file goes, so the rename onto it fails. A quota caller subtracts
-	// what this returns from its running total, so the reclaim must still be
-	// reported: the bytes are gone, and discarding that would evict more mirrors
-	// to reach a target already met.
+	// A directory where the record file goes breaks the post-eviction flush.
+	//
+	// The reclaim must still be reported: a quota caller subtracts it from its running total,
+	// and discarding it would evict more mirrors to reach a target already met.
 	record := filepath.Join(manager.config.MirrorRoot, lastServedFile)
 	assert.NoError(t, os.Remove(record))
 	assert.NoError(t, os.Mkdir(record, 0o750))
@@ -117,9 +112,9 @@ func TestEvictForQuotaReportsUnreclaimedWhenDeleteFails(t *testing.T) {
 	ctx, manager, create := newMirrorManager(t)
 	repo := create("https://github.com/org/stuck")
 
-	// The mirror is unlinked but its staged copy survives, so the bytes are
-	// still on the volume with nothing serving them. A quota caller that
-	// subtracted them would stop reclaiming short of its target.
+	// The mirror is unlinked but its staged copy survives, so the bytes are still on the volume.
+	//
+	// A quota caller that subtracted them would stop reclaiming short of its target.
 	manager.removeAll = func(string) error { return os.ErrPermission }
 
 	result, err := manager.EvictForQuota(ctx, repo)
@@ -157,6 +152,8 @@ func TestReclaimLeftoversRetriesUndeletedStagedMirror(t *testing.T) {
 	remaining, err = manager.ReclaimLeftovers()
 	assert.NoError(t, err)
 	assert.Zero(t, len(remaining), "a successful retry stops the bytes being counted")
+	manager.leftoversMu.Lock()
+	defer manager.leftoversMu.Unlock()
 	assert.Zero(t, len(manager.leftovers), "a reclaimed leftover must not be retried forever")
 }
 
@@ -194,9 +191,9 @@ func TestIdleMirrorsIgnoresRecentlyServed(t *testing.T) {
 	fresh := create("https://github.com/org/fresh")
 	stale := create("https://github.com/org/stale")
 
-	stale.mu.Lock()
+	stale.metaMu.Lock()
 	stale.lastServed = time.Now().Add(-2 * time.Hour)
-	stale.mu.Unlock()
+	stale.metaMu.Unlock()
 
 	idle := manager.IdleMirrors(time.Hour)
 	assert.Equal(t, 1, len(idle))
@@ -215,9 +212,9 @@ func TestMarkServedSurvivesReload(t *testing.T) {
 	manager.lastServed.mu.Unlock()
 	assert.NoError(t, manager.MarkServed(repo))
 
-	// A new Manager over the same root stands in for a pod restart: without
-	// the on-disk record every mirror would look freshly served and the idle
-	// clock would restart on every deploy.
+	// A new Manager over the same root stands in for a pod restart.
+	//
+	// Without the on-disk record every mirror would look freshly served on every deploy.
 	reloaded, err := NewManager(ctx, Config{MirrorRoot: manager.config.MirrorRoot, MirrorTTL: time.Hour}, nil)
 	assert.NoError(t, err)
 	again, err := reloaded.GetOrCreate(ctx, "https://github.com/org/persisted")
@@ -230,17 +227,17 @@ func TestUnservedMirrorIdleClockSurvivesRestart(t *testing.T) {
 	const url = "https://github.com/org/never-served"
 	repo := create(url)
 
-	// Deliberately no MarkServed: this mirror exists on disk and no client has
-	// ever asked for it. The invented seed must still reach the record, or the
-	// next process start invents a new one and the clock never advances.
+	// Deliberately no MarkServed: no client has ever asked for this mirror.
+	//
+	// The invented seed must still be persisted, or each restart invents a new one and the clock never advances.
 	assert.NotZero(t, repo.LastServed())
 	persisted := manager.lastServed.get(url)
 	assert.NotZero(t, persisted, "an unserved mirror's seeded idle clock must be persisted")
 	assert.Equal(t, repo.LastServed().Unix(), persisted.Unix())
 
-	// Backdate it to stand in for the mirror having sat unserved for a full
-	// idle period. Written directly because record() throttles a value this
-	// close to the stored one and would drop it.
+	// Backdate to stand in for a full idle period unserved.
+	//
+	// Written directly because record() throttles a value this close to the stored one.
 	backdated := time.Now().Add(-2 * time.Hour)
 	manager.lastServed.mu.Lock()
 	manager.lastServed.times[url] = backdated
@@ -270,8 +267,7 @@ func TestSeedLastServedPersistsOnlyExistingMirrors(t *testing.T) {
 	assert.NotZero(t, seeded)
 	assert.Equal(t, seeded.Unix(), manager.lastServed.get(onDiskURL).Unix(), "seed must be persisted")
 
-	// Backdate, then seed again: the existing record wins, so an unserved
-	// mirror keeps ageing instead of being refreshed on every observation.
+	// The existing record wins, so an unserved mirror keeps ageing instead of being refreshed.
 	backdated := time.Now().Add(-3 * time.Hour)
 	manager.lastServed.mu.Lock()
 	manager.lastServed.times[onDiskURL] = backdated
@@ -280,8 +276,7 @@ func TestSeedLastServedPersistsOnlyExistingMirrors(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, backdated.Unix(), existing.Unix())
 
-	// A repository with nothing on disk is about to be served, and MarkServed
-	// records that, so seeding leaves nothing behind.
+	// Nothing on disk means it is about to be served and MarkServed records it, so seeding persists nothing.
 	unseeded, err := manager.seedLastServed(newURL, false)
 	assert.NoError(t, err)
 	assert.NotZero(t, unseeded)
@@ -312,8 +307,7 @@ func TestDiscoverExistingPersistsSeedsForEveryMirror(t *testing.T) {
 		assert.Equal(t, repo.LastServed().Unix(), persisted.Unix())
 	}
 
-	// Backdate the record to stand in for the mirrors having sat unserved for a
-	// full idle period, then discover again as a redeploy would.
+	// Backdate to a full idle period unserved, then discover again as a redeploy would.
 	backdated := time.Now().Add(-3 * time.Hour)
 	store := loadLastServedStore(root)
 	store.mu.Lock()
@@ -346,9 +340,9 @@ func TestDiscoverExistingPersistsSeedsWhenWalkFails(t *testing.T) {
 	assert.NoError(t, os.MkdirAll(filepath.Dir(reached), 0o750))
 	assert.NoError(t, exec.Command("git", "clone", "--bare", upstream, reached).Run())
 
-	// Walked after the mirror above, and looks like a mirror without being a
-	// git repository, so configuring it fails and aborts the walk once a mirror
-	// has already been registered.
+	// Walked after the mirror above; it has a HEAD but is not a git repository.
+	//
+	// Configuring it fails and aborts the walk after a mirror is already registered.
 	broken := filepath.Join(root, "zzz.example.com", "org", "mirror")
 	assert.NoError(t, os.MkdirAll(broken, 0o750))
 	assert.NoError(t, os.WriteFile(filepath.Join(broken, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600))
@@ -397,8 +391,7 @@ func TestLastServedStoreToleratesCorruptFile(t *testing.T) {
 	root := t.TempDir()
 	assert.NoError(t, os.WriteFile(filepath.Join(root, lastServedFile), []byte("{not json"), 0o600))
 
-	// Failing closed here would make every mirror look ancient and evict the
-	// entire cache on the next scan, so a corrupt record must read as empty.
+	// A corrupt record must read as empty: failing closed would evict the entire cache on the next scan.
 	store := loadLastServedStore(root)
 	assert.Zero(t, store.get("https://github.com/org/repo"))
 
