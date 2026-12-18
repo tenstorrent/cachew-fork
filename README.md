@@ -74,6 +74,11 @@ Caches [Hermit](https://cashapp.github.io/hermit/) package downloads. GitHub rel
 hermit {}
 ```
 
+With the default `github-base-url`, cachewd answers `/hermit/github.com/{org}/{repo}/releases/download/...` by
+sending a new request to itself at `http://127.0.0.1:8080/github.com/...`. The OPA policy sees that second request
+arrive from `127.0.0.1`, not from the client. A rule that restricts `/github.com/` by path or by `input.remote_addr`
+therefore does not apply to clients that enter through `/hermit/github.com/`: restrict that path with the same rule.
+
 ### Artifactory
 
 Caches artifacts from JFrog Artifactory with host-based or path-based routing.
@@ -373,7 +378,8 @@ the life of the process and re-reported on every collection.
 `check="upstream"` is the git strategy's `disable-upstream-authz`; `check="object_api"` is the object API's
 `disable-git-object-authz`. Both are meant to page someone — see [Per-repository client authorization](docs/git-authz.md).
 
-Admin endpoints: `/_liveness`, `/_readiness`, `PUT /admin/log/level`, `/admin/pprof/`.
+Admin endpoints: `/_liveness`, `/_readiness`, `PUT /admin/log/level`, and `/admin/pprof/` when `cachewd` is started
+with `--pprof` (or `CACHEW_PPROF=true`).
 
 GitHub App installations are checked at startup and every minute via `/rate_limit`.
 The poller includes every listed installation and the configured fallback organization.

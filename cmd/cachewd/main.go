@@ -88,8 +88,13 @@ type CLI struct {
 
 	// MutexProfileFraction sets the mutex contention sample rate (1/N events) for /debug/pprof/mutex.
 	//
-	// 0 disables sampling. The /admin/pprof/* endpoints are always mounted; this only controls sampling.
+	// 0 disables sampling. It only controls sampling; Pprof decides whether /admin/pprof/* is mounted.
 	MutexProfileFraction int `help:"Mutex contention profile sample rate (1/N events). 0 disables mutex profiling." env:"MUTEX_PROFILE_FRACTION" default:"100"`
+
+	// Pprof mounts the /admin/pprof/* profiling endpoints on the main listener.
+	//
+	// Off by default: nothing cachew itself serves or calls needs them, and they expose runtime internals.
+	Pprof bool `help:"Mount the /admin/pprof/ profiling endpoints on the main listener." env:"CACHEW_PPROF" default:"false"`
 }
 
 func main() {
@@ -162,7 +167,9 @@ func main() {
 	// Deferred so the final lifetime totals save runs after in-flight serves drain.
 	defer telemetry.close(ctx, logger)
 
-	mux, err := newMux(ctx, &shuttingDown, cr, mr, sr, providersConfigHCL, envars, telemetry.totals)
+	fatalIfError(ctx, logger, checkHermitForwardTarget(providersConfigHCL, envars, globalConfig.Bind), "Failed to load config")
+
+	mux, err := newMux(ctx, &shuttingDown, cr, mr, sr, providersConfigHCL, envars, telemetry.totals, cli.Pprof)
 	fatalIfError(ctx, logger, err, "Failed to load config")
 
 	// One compiled policy gates both listeners, so the metrics port cannot end
@@ -396,7 +403,7 @@ func printSchema(kctx *kong.Context, cr *cache.Registry, mr *metadatadb.Registry
 	}
 }
 
-func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, mr *metadatadb.Registry, sr *strategy.Registry, providersConfigHCL *hcl.AST, vars map[string]string, totals *transfer.Totals) (http.Handler, error) {
+func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, mr *metadatadb.Registry, sr *strategy.Registry, providersConfigHCL *hcl.AST, vars map[string]string, totals *transfer.Totals, pprofEnabled bool) (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /_liveness", func(w http.ResponseWriter, _ *http.Request) {
@@ -438,10 +445,9 @@ func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, 
 
 	handleLifetimeTotals(mux, totals)
 
-	mux.Handle("/admin/pprof/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = "/debug/pprof/" + r.URL.Path[len("/admin/pprof/"):]
-		http.DefaultServeMux.ServeHTTP(w, r)
-	}))
+	if pprofEnabled {
+		handlePprof(mux)
+	}
 
 	handler, loaded, err := config.Load(ctx, cr, mr, sr, providersConfigHCL, mux, vars)
 	if err != nil {
@@ -450,6 +456,61 @@ func newMux(ctx context.Context, shuttingDown *atomic.Bool, cr *cache.Registry, 
 	readiers = loaded
 
 	return handler, nil
+}
+
+func handlePprof(mux *http.ServeMux) {
+	mux.Handle("/admin/pprof/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/debug/pprof/" + r.URL.Path[len("/admin/pprof/"):]
+		http.DefaultServeMux.ServeHTTP(w, r)
+	}))
+}
+
+// A default hermit forward reaches whatever holds 127.0.0.1:8080, so refuse to start when that is not this server.
+func checkHermitForwardTarget(providers *hcl.AST, vars map[string]string, bind string) error {
+	for _, entry := range providers.Entries {
+		block, ok := entry.(*hcl.Block)
+		if !ok || block.Name != "strategy" || len(block.Labels) == 0 || block.Labels[0] != "hermit" {
+			continue
+		}
+		if hermitGitHubBaseURL(block, vars) != strategy.DefaultHermitGitHubBaseURL || bindServesLoopback8080(bind) {
+			continue
+		}
+		return errors.Errorf("%s: strategy hermit forwards GitHub release requests to %s, but bind is %q; "+
+			"set github-base-url to a URL that reaches this server's /github.com route",
+			block.Pos, strategy.DefaultHermitGitHubBaseURL, bind)
+	}
+	return nil
+}
+
+func hermitGitHubBaseURL(block *hcl.Block, vars map[string]string) string {
+	baseURL := strategy.DefaultHermitGitHubBaseURL
+	for _, entry := range block.Body {
+		attr, ok := entry.(*hcl.Attribute)
+		if !ok || attr.Key != "github-base-url" {
+			continue
+		}
+		baseURL = ""
+		if value, ok := attr.Value.(*hcl.String); ok {
+			baseURL = os.Expand(value.Str, func(key string) string { return vars[key] })
+		}
+	}
+	return baseURL
+}
+
+// Unparseable binds and host names count as serving it: the listener reports those itself.
+func bindServesLoopback8080(bind string) bool { //nolint:privatedoc // explains why unknowns pass
+	host, port, err := net.SplitHostPort(bind)
+	if err != nil {
+		return true
+	}
+	if port != "8080" {
+		return false
+	}
+	if host == "" || host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || ip.IsUnspecified() || ip.Equal(net.IPv4(127, 0, 0, 1))
 }
 
 func runOPATests(ctx context.Context, logger *slog.Logger, cfg opa.Config) {
@@ -563,7 +624,7 @@ func newServer(
 func configureProcess(logger *slog.Logger, mutexProfileFraction int, upstreamBackoff, upstreamBackoffMax time.Duration) {
 	// Enable mutex sampling for /admin/pprof/mutex.
 	//
-	// The pprof endpoints are mounted on the main listener via net/http/pprof; OPA gates external access.
+	// With --pprof the endpoints are mounted on the main listener via net/http/pprof; OPA gates external access.
 	runtime.SetMutexProfileFraction(mutexProfileFraction)
 
 	// All strategies using http.DefaultTransport share per-host and per-credential 429 cooldowns.

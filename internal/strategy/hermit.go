@@ -31,7 +31,8 @@ func RegisterHermit(r *Registry, spools spool.Provider) {
 	})
 }
 
-const defaultGitHubBaseURL = "http://127.0.0.1:8080/github.com"
+// DefaultHermitGitHubBaseURL forwards GitHub release requests back to this server.
+const DefaultHermitGitHubBaseURL = "http://127.0.0.1:8080/github.com"
 
 // hermitBinaryPattern matches the Hermit self-update binary (e.g. hermit-linux-amd64.gz).
 //
@@ -75,11 +76,16 @@ func NewHermit(ctx context.Context, config HermitConfig, _ jobscheduler.Schedule
 	mux.Handle("GET /hermit/{host}/{path...}", s.directHandler)
 
 	if config.GitHubBaseURL != "" {
-		isInternalRedirect := config.GitHubBaseURL == defaultGitHubBaseURL
+		isInternalRedirect := config.GitHubBaseURL == DefaultHermitGitHubBaseURL
 		s.redirectHandler = s.createRedirectHandler(isInternalRedirect, c, spools)
 		mux.Handle("GET /hermit/github.com/{org}/{repo}/releases/download/{path...}", s.redirectHandler)
 		logger.InfoContext(ctx, "Hermit strategy initialized", "github_base_url", config.GitHubBaseURL,
 			"internal_redirect", isInternalRedirect)
+		if isInternalRedirect {
+			logger.WarnContext(ctx, "Hermit GitHub release requests are re-issued from 127.0.0.1 to /github.com/; "+
+				"an OPA rule that restricts /github.com/ by path or client address must restrict /hermit/github.com/ too",
+				"github_base_url", config.GitHubBaseURL)
+		}
 	} else {
 		logger.InfoContext(ctx, "Hermit strategy initialized")
 	}
