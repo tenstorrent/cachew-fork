@@ -143,6 +143,9 @@ type Repository struct {
 	refCheckErrAt     time.Time // set when a ref check fails; gates the failure backoff
 	refCheckInFlight  chan struct{}
 	fetchFailures     int
+	// cloneAuthFailures counts consecutive clones that failed against an upstream refusing anonymous access.
+	cloneAuthFailures    int
+	lastCloneAuthFailure time.Time
 	// unsatisfiable records when upstream last could not satisfy an EnsureRefs entry, so repeats skip the round trip.
 	unsatisfiable      map[string]time.Time
 	fetchSem           chan struct{}
@@ -833,6 +836,25 @@ func (r *Repository) BackgroundFetchBackoff(base time.Duration) time.Duration {
 	return remaining
 }
 
+// RecordCloneAuthFailure notes a clone that failed against an upstream requiring authentication.
+func (r *Repository) RecordCloneAuthFailure() {
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	r.cloneAuthFailures++
+	r.lastCloneAuthFailure = time.Now()
+}
+
+// CloneAuthBackoff returns how much longer request-driven clones must be deferred, or zero if one may run now.
+//
+// Without credentials upstream accepts a private clone always fails, so retrying per request only queues failures.
+// It starts at base and doubles up to MaxFetchBackoff, so credentials added later are picked up.
+func (r *Repository) CloneAuthBackoff(base time.Duration) time.Duration {
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	remaining := FetchBackoff(base, r.cloneAuthFailures) - time.Since(r.lastCloneAuthFailure)
+	return max(remaining, 0)
+}
+
 // FetchBackoff returns the interval to wait after the given number of
 // consecutive fetch failures, starting at base and doubling per failure,
 // capped at MaxFetchBackoff. Zero failures means no backoff, so healthy
@@ -1049,6 +1071,9 @@ func (r *Repository) MarkReady() {
 	r.state = StateReady
 	r.mu.Unlock()
 	r.setLastFetch(time.Now())
+	r.metaMu.Lock()
+	r.cloneAuthFailures = 0
+	r.metaMu.Unlock()
 }
 
 // Clone starts one mirror clone. Other callers wait for the result.
@@ -1106,16 +1131,14 @@ func (r *Repository) CloneClaimed(ctx context.Context) error {
 
 	err := r.executeClone(ctx)
 
-	r.mu.Lock()
 	if err != nil {
+		r.mu.Lock()
 		r.state = StateEmpty
 		r.mu.Unlock()
 		return err
 	}
 
-	r.state = StateReady
-	r.mu.Unlock()
-	r.setLastFetch(time.Now())
+	r.MarkReady()
 	return nil
 }
 

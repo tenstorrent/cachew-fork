@@ -726,6 +726,12 @@ func (s *Strategy) handleGitRequest(w http.ResponseWriter, r *http.Request, host
 		}
 
 	case gitclone.StateCloning, gitclone.StateEmpty:
+		if state == gitclone.StateEmpty && s.cloneBackingOff(repo) {
+			// Nothing will clean up spools without a clone, so forward unspooled.
+			logger.DebugContext(ctx, "Clone backing off after auth failures, forwarding to upstream")
+			s.forwardToUpstream(w, r, host, pathValue)
+			return
+		}
 		if state == gitclone.StateEmpty {
 			logger.DebugContext(ctx, "Starting background clone, forwarding to upstream")
 			s.scheduler.Submit(repo.UpstreamURL(), "clone", func(ctx context.Context) error {
@@ -1205,6 +1211,7 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 
 	if err != nil {
 		s.metrics.recordOperation(ctx, "clone", "error", "background", time.Since(cloneStart))
+		s.recordCloneAuthFailure(ctx, repo)
 		return errors.Wrapf(err, "clone %s", upstream)
 	}
 
@@ -1213,6 +1220,24 @@ func (s *Strategy) startClone(ctx context.Context, repo *gitclone.Repository) (r
 
 	s.scheduleMaintenanceJobs(repo)
 	return nil
+}
+
+// recordCloneAuthFailure starts or extends the clone backoff when upstream refuses repo anonymously.
+//
+// The visibility probe stands in for parsing git's output, and a probe error
+// records nothing so an unreachable upstream never suppresses clones.
+func (s *Strategy) recordCloneAuthFailure(ctx context.Context, repo *gitclone.Repository) { //nolint:privatedoc // explains why the probe is used
+	requiresAuth, err := s.authz.RequiresAuth(ctx, repo.UpstreamURL())
+	if err != nil || !requiresAuth {
+		return
+	}
+	repo.RecordCloneAuthFailure()
+	logging.FromContext(ctx).InfoContext(ctx, "Clone of auth-required repository failed, backing off", "upstream",
+		repo.UpstreamURL(), "backoff", repo.CloneAuthBackoff(s.cloneManager.Config().FetchInterval))
+}
+
+func (s *Strategy) cloneBackingOff(repo *gitclone.Repository) bool {
+	return repo.CloneAuthBackoff(s.cloneManager.Config().FetchInterval) > 0
 }
 
 // tryRestoreSnapshot restores a mirror from a cached bare-repository snapshot.

@@ -1742,6 +1742,28 @@ func TestRepositoryBackgroundFetchBackoff(t *testing.T) {
 	assert.True(t, !repo.LastFetch().IsZero())
 }
 
+func TestRepositoryCloneAuthBackoff(t *testing.T) {
+	base := 15 * time.Minute
+	repo := &Repository{state: StateEmpty}
+
+	assert.Equal(t, time.Duration(0), repo.CloneAuthBackoff(base))
+
+	repo.RecordCloneAuthFailure()
+	assert.True(t, repo.CloneAuthBackoff(base) > 14*time.Minute)
+
+	repo.RecordCloneAuthFailure()
+	assert.True(t, repo.CloneAuthBackoff(base) > 29*time.Minute)
+
+	repo.metaMu.Lock()
+	repo.lastCloneAuthFailure = time.Now().Add(-2 * time.Hour)
+	repo.metaMu.Unlock()
+	assert.Equal(t, time.Duration(0), repo.CloneAuthBackoff(base))
+
+	repo.RecordCloneAuthFailure()
+	repo.MarkReady()
+	assert.Equal(t, time.Duration(0), repo.CloneAuthBackoff(base))
+}
+
 func TestRepositoryFetchBackoffAcrossRealFetches(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()

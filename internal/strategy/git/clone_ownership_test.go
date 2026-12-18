@@ -3,6 +3,7 @@ package git //nolint:testpackage // This test needs access to the spool mutex.
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/cache"
 	"github.com/tenstorrent/internal-cachew/internal/gitclone"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/repoauthz"
 )
 
 func TestCloneFailurePreservesSuccessorOwnership(t *testing.T) {
@@ -28,7 +30,8 @@ func TestCloneFailurePreservesSuccessorOwnership(t *testing.T) {
 	assert.NoError(t, err)
 	repo, err := manager.GetOrCreate(ctx, "https://example.test/example/repo")
 	assert.NoError(t, err)
-	s := &Strategy{cache: memCache, cloneManager: manager, metrics: newGitMetrics(ctx, Config{}, logging.FromContext(ctx))}
+	s := &Strategy{cache: memCache, cloneManager: manager, metrics: newGitMetrics(ctx, Config{}, logging.FromContext(ctx)),
+		authz: repoauthz.NewAuthorizer(&http.Client{Transport: &stubTransport{status: http.StatusOK}}, time.Minute)}
 
 	s.spoolsMu.Lock()
 	locked := true
