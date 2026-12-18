@@ -404,3 +404,28 @@ func TestMiddlewareEmptyPolicyDeniesAll(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, w.Code)
 	}
 }
+
+func TestMiddlewareExposesAuthorizerToHandlers(t *testing.T) {
+	policy := `package cachew.authz
+default allow := false
+allow if input.path[0] == "open"
+`
+	var open, closed bool
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		authorizer, ok := opa.FromContext(r.Context())
+		assert.True(t, ok)
+		var err error
+		open, err = authorizer.Allowed(r)
+		assert.NoError(t, err)
+		closed, err = authorizer.Allowed(newRequest(http.MethodGet, "/closed/x"))
+		assert.NoError(t, err)
+	})
+	handler, err := opa.Middleware(t.Context(), opa.Config{Policy: policy}, next)
+	assert.NoError(t, err)
+	handler.ServeHTTP(httptest.NewRecorder(), newRequest(http.MethodGet, "/open/x"))
+	assert.True(t, open)
+	assert.False(t, closed)
+
+	_, ok := opa.FromContext(t.Context())
+	assert.False(t, ok)
+}

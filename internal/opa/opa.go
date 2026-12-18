@@ -65,13 +65,27 @@ func New(ctx context.Context, cfg Config) (*Authorizer, error) {
 	return &Authorizer{prepared: prepared}, nil
 }
 
+type authorizerKey struct{}
+
+// FromContext returns the Authorizer whose Middleware admitted the request carrying ctx.
+//
+// Handlers that re-issue a request to another route use it to check the client against that route first.
+func FromContext(ctx context.Context) (*Authorizer, bool) {
+	a, ok := ctx.Value(authorizerKey{}).(*Authorizer)
+	return a, ok
+}
+
+// Allowed reports whether the policy allows r, judged by its method, path, headers and remote address.
+func (a *Authorizer) Allowed(r *http.Request) (bool, error) {
+	return evalAllow(r.Context(), a.prepared, buildInput(r))
+}
+
 // Middleware returns an http.Handler that rejects requests with 403 unless the policy allows them.
 func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		input := buildInput(r)
 		logger := logging.FromContext(r.Context())
 
-		allowed, err := evalAllow(r.Context(), a.prepared, input)
+		allowed, err := a.Allowed(r)
 		if err != nil {
 			logger.ErrorContext(r.Context(), "OPA evaluation failed", "error", err)
 			http.Error(w, "policy evaluation error", http.StatusInternalServerError)
@@ -90,7 +104,7 @@ func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authorizerKey{}, a)))
 	})
 }
 

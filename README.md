@@ -75,9 +75,8 @@ hermit {}
 ```
 
 With the default `github-base-url`, cachewd answers `/hermit/github.com/{org}/{repo}/releases/download/...` by
-sending a new request to itself at `http://127.0.0.1:8080/github.com/...`. The OPA policy sees that second request
-arrive from `127.0.0.1`, not from the client. A rule that restricts `/github.com/` by path or by `input.remote_addr`
-therefore does not apply to clients that enter through `/hermit/github.com/`: restrict that path with the same rule.
+sending a new request to itself at `http://127.0.0.1:8080/github.com/...`. Before it does, the OPA policy is also
+applied to the client for that `/github.com/...` path, so a rule that restricts `/github.com/` binds hermit clients too.
 
 ### Artifactory
 

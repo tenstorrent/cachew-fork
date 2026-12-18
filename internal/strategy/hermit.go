@@ -15,6 +15,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/jobscheduler"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/opa"
 	"github.com/tenstorrent/internal-cachew/internal/spool"
 	"github.com/tenstorrent/internal-cachew/internal/strategy/handler"
 	"github.com/tenstorrent/internal-cachew/internal/transfer"
@@ -81,11 +82,6 @@ func NewHermit(ctx context.Context, config HermitConfig, _ jobscheduler.Schedule
 		mux.Handle("GET /hermit/github.com/{org}/{repo}/releases/download/{path...}", s.redirectHandler)
 		logger.InfoContext(ctx, "Hermit strategy initialized", "github_base_url", config.GitHubBaseURL,
 			"internal_redirect", isInternalRedirect)
-		if isInternalRedirect {
-			logger.WarnContext(ctx, "Hermit GitHub release requests are re-issued from 127.0.0.1 to /github.com/; "+
-				"an OPA rule that restricts /github.com/ by path or client address must restrict /hermit/github.com/ too",
-				"github_base_url", config.GitHubBaseURL)
-		}
 	} else {
 		logger.InfoContext(ctx, "Hermit strategy initialized")
 	}
@@ -123,14 +119,45 @@ func (s *Hermit) createRedirectHandler(isInternalRedirect bool, c cache.Cache, s
 	if isInternalRedirect {
 		h.InternalForward()
 	}
-	return h.
-		CacheKey(func(r *http.Request) string {
-			return s.buildGitHubURL(r)
-		}).
-		Transform(func(r *http.Request) (*http.Request, error) {
-			s.logger.DebugContext(r.Context(), "Redirect handler called for GitHub release")
-			return s.buildRedirectRequest(r)
-		})
+	h.CacheKey(func(r *http.Request) string {
+		return s.buildGitHubURL(r)
+	}).Transform(func(r *http.Request) (*http.Request, error) {
+		s.logger.DebugContext(r.Context(), "Redirect handler called for GitHub release")
+		return s.buildRedirectRequest(r)
+	})
+	if isInternalRedirect {
+		return s.authorizeForward(h)
+	}
+	return h
+}
+
+// authorizeForward applies the request policy to the /github.com/ route on the client's behalf.
+//
+// The forward reaches that route from 127.0.0.1, so the policy would otherwise never judge the real client
+// against it. A request that carries no policy is refused rather than forwarded unchecked.
+func (s *Hermit) authorizeForward(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorizer, ok := opa.FromContext(r.Context())
+		if !ok {
+			s.logger.ErrorContext(r.Context(), "Hermit forward refused: request carries no policy", "path", r.URL.Path)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		target := r.Clone(r.Context())
+		target.URL = &url.URL{Path: "/github.com/" + s.githubReleasePath(r), RawQuery: r.URL.RawQuery}
+		allowed, err := authorizer.Allowed(target)
+		if err != nil {
+			s.logger.ErrorContext(r.Context(), "OPA evaluation failed", "error", err)
+			http.Error(w, "policy evaluation error", http.StatusInternalServerError)
+			return
+		}
+		if !allowed {
+			s.logger.WarnContext(r.Context(), "OPA denied hermit forward", "path", target.URL.Path, "remote_addr", r.RemoteAddr)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Hermit) githubReleasePath(r *http.Request) string {

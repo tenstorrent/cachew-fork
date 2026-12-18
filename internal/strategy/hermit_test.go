@@ -15,6 +15,7 @@ import (
 	"github.com/tenstorrent/internal-cachew/internal/githubapp"
 	"github.com/tenstorrent/internal-cachew/internal/httputil"
 	"github.com/tenstorrent/internal-cachew/internal/logging"
+	"github.com/tenstorrent/internal-cachew/internal/opa"
 	"github.com/tenstorrent/internal-cachew/internal/strategy"
 )
 
@@ -106,6 +107,8 @@ func TestHermitInternalForwardSkipsCooldown(t *testing.T) {
 	_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: "http://127.0.0.1:8080/github.com"},
 		nil, c, mux, newTestSpools(t))
 	assert.NoError(t, err)
+	server, err := opa.Middleware(ctx, opa.Config{}, mux)
+	assert.NoError(t, err)
 	for _, tt := range []struct {
 		path   string
 		status int
@@ -114,10 +117,68 @@ func TestHermitInternalForwardSkipsCooldown(t *testing.T) {
 		{"/hermit/github.com/other/tool/releases/download/v2/file", http.StatusOK},
 	} {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, tt.path, nil))
+		server.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, tt.path, nil))
 		assert.Equal(t, tt.status, w.Code, tt.path)
 	}
 	assert.Equal(t, []string{"/github.com/org/repo/releases/download/v1/limited", "/github.com/other/tool/releases/download/v2/file"}, paths)
+}
+
+func TestHermitInternalForwardAppliesPolicyToTarget(t *testing.T) {
+	httpTransportMutexHermit.Lock()
+	defer httpTransportMutexHermit.Unlock()
+
+	const policy = `package cachew.authz
+
+default allow := false
+allow if input.path[0] != "github.com"
+allow if startswith(input.remote_addr, "127.0.0.1:")
+`
+	const path = "/hermit/github.com/org/repo/releases/download/v1/file"
+	tests := []struct {
+		name       string
+		remoteAddr string
+		noPolicy   bool
+		status     int
+		forwarded  int
+	}{
+		{name: "ClientDeniedOnTarget", remoteAddr: "192.0.2.1:1234", status: http.StatusForbidden},
+		{name: "ClientAllowedOnTarget", remoteAddr: "127.0.0.1:1234", status: http.StatusOK, forwarded: 1},
+		{name: "NoPolicyInContext", remoteAddr: "127.0.0.1:1234", noPolicy: true, status: http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			forwarded := 0
+			loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				forwarded++
+				_, _ = w.Write([]byte("release"))
+			}))
+			defer loopback.Close()
+			original := http.DefaultTransport
+			http.DefaultTransport = &mockTransport{backend: loopback, originalTransport: original} //nolint:reassign
+			defer func() { http.DefaultTransport = original }()                                    //nolint:reassign
+
+			_, ctx, _ := logging.Configure(t.Context(), logging.Config{Level: "error"})
+			c, err := cache.NewMemory(ctx, cache.MemoryConfig{MaxTTL: time.Hour})
+			assert.NoError(t, err)
+			defer c.Close()
+			mux := http.NewServeMux()
+			_, err = strategy.NewHermit(ctx, strategy.HermitConfig{GitHubBaseURL: strategy.DefaultHermitGitHubBaseURL},
+				nil, c, mux, newTestSpools(t))
+			assert.NoError(t, err)
+			var server http.Handler = mux
+			if !tt.noPolicy {
+				server, err = opa.Middleware(ctx, opa.Config{Policy: policy}, mux)
+				assert.NoError(t, err)
+			}
+
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+			req.RemoteAddr = tt.remoteAddr
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, req)
+			assert.Equal(t, tt.status, w.Code)
+			assert.Equal(t, tt.forwarded, forwarded)
+		})
+	}
 }
 
 func TestHermitBinaryShortTTL(t *testing.T) {
